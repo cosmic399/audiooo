@@ -81,7 +81,7 @@ object AudioCacheManager {
         }
 
         val lengthBytes = if (track.durationSec in 1..MAX_PREFETCH_SECONDS) {
-            C.LENGTH_UNBOUNDED.toLong()
+            C.LENGTH_UNSET.toLong()
         } else {
             // Bytes per second = bitrateKbps * 1000 / 8; 25 minutes = 1500 seconds
             val bps = (track.streamBitrateKbps.coerceIn(64, 320) * 1000L) / 8L
