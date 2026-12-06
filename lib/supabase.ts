@@ -1,27 +1,27 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 
-// Detect if real Supabase keys are configured
-export const isSupabaseConfigured = 
-  supabaseUrl && 
-  supabaseAnonKey && 
-  supabaseUrl !== 'https://your-supabase-id.supabase.co' && 
-  supabaseAnonKey !== 'your-anon-key' &&
-  !supabaseAnonKey.includes('your-anon-key');
+export const isSupabaseConfigured = Boolean(
+  supabaseUrl &&
+    supabaseAnonKey &&
+    supabaseUrl !== 'https://your-supabase-id.supabase.co' &&
+    supabaseAnonKey !== 'your-anon-key' &&
+    !supabaseAnonKey.includes('your-anon-key')
+);
 
-let supabaseInstance: ReturnType<typeof createClient> | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type LooseClient = SupabaseClient<any, 'public', any>;
+
+let supabaseInstance: LooseClient | null = null;
 
 if (isSupabaseConfigured) {
   try {
     supabaseInstance = createClient(supabaseUrl, supabaseAnonKey);
-    console.log("Supabase Client initialized successfully.");
   } catch (err) {
-    console.error("Failed to initialize Supabase client:", err);
+    console.error('Failed to initialize Supabase client:', err);
   }
-} else {
-  console.warn("Supabase is not configured or using placeholders. Operating in Local Storage Fallback Mode.");
 }
 
 export const supabase = supabaseInstance;
