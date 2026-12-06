@@ -1,0 +1,29 @@
+package com.audiooo.phone.model
+
+data class Track(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val durationSec: Long,
+    val thumbnailUrl: String,
+    val youtubeUrl: String,
+    val streamUrl: String? = null,
+    val streamBitrateKbps: Int = 128,
+    val isCached: Boolean = false
+)
+
+data class Playlist(
+    val id: String,
+    val name: String,
+    val tracks: List<Track> = emptyList()
+)
+
+enum class AppThemeMode { CYBER, SPOTIFY }
+enum class OrderMode { IN_ORDER, RANDOM }
+enum class FeedTab { SIMILAR, QUEUE, PLAYLISTS }
+
+data class ChatMessage(
+    val id: String,
+    val text: String,
+    val isUser: Boolean
+)

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal Cyber-Cat Ear & Visor Glyph -->
+    <path android:fillColor="#FF1675" android:pathData="M28,44 L36,24 L48,38 Z" />
+    <path android:fillColor="#00F0FF" android:pathData="M80,44 L72,24 L60,38 Z" />
+    <path android:fillColor="#111118" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:pathData="M30,42 h48 v30 a10,10 0 0,1 -10,10 h-28 a10,10 0 0,1 -10,-10 Z" />
+    <path android:fillColor="#00F0FF" android:pathData="M34,50 h40 l-4,11 h-32 Z" />
+    <path android:strokeColor="#39FF14" android:strokeWidth="3" android:pathData="M42,55.5 h9 M57,55.5 h9" />
+</vector>
