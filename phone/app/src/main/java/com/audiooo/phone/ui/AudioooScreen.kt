@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,9 +47,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,8 +61,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +78,7 @@ import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -542,6 +548,16 @@ private fun PlayerDeckSection(
     val track = state.currentTrack
     val isCurrentDownloaded = track != null && state.downloadedTracks.any { it.id == track.id }
     val currentDownloadProgress = track?.let { state.downloadingIds[it.id] }
+    val haptic = LocalHapticFeedback.current
+    var seekPulseSide by remember { mutableStateOf<Int?>(null) }
+    var seekPulseTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(seekPulseTrigger) {
+        if (seekPulseTrigger > 0) {
+            delay(650L)
+            seekPulseSide = null
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -561,6 +577,17 @@ private fun PlayerDeckSection(
                     .clip(RoundedCornerShape(16.dp))
                     .background(colors.surface)
                     .border(1.dp, colors.border, RoundedCornerShape(16.dp))
+                    .pointerInput(track?.id) {
+                        detectTapGestures(
+                            onDoubleTap = { offset ->
+                                val isLeft = offset.x < (size.width / 2f)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.seekBy(if (isLeft) -10_000L else 10_000L)
+                                seekPulseSide = if (isLeft) -1 else 1
+                                seekPulseTrigger++
+                            }
+                        )
+                    }
             ) {
                 AsyncImage(
                     model = track?.thumbnailUrl,
@@ -568,6 +595,25 @@ private fun PlayerDeckSection(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                seekPulseSide?.let { side ->
+                    Box(
+                        modifier = Modifier
+                            .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = 24.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.72f))
+                            .border(1.dp, if (side < 0) colors.neonPink else colors.neonBlue, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = if (side < 0) "↺ 10s" else "10s ↻",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
                 if (state.isBuffering) {
                     Box(
                         modifier = Modifier

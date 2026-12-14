@@ -730,6 +730,16 @@ object PlaybackCoordinator {
         flushStateSync(synchronous = false)
     }
 
+    fun seekBy(deltaMs: Long) {
+        val player = activePlayer
+        val cur = player?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
+        val rawDur = player?.duration?.takeIf { it > 0L }
+            ?: ((_ui.value.currentTrack?.durationSec ?: 0L) * 1000L)
+        val maxDur = if (rawDur > 0L) rawDur else Long.MAX_VALUE
+        val target = (cur + deltaMs).coerceIn(0L, maxDur)
+        seekTo(target)
+    }
+
     fun setVolume(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
