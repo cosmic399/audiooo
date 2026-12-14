@@ -2,9 +2,9 @@ package com.audiooo.phone.player
 
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
+import android.os.PowerManager
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -44,6 +44,7 @@ object PlaybackCoordinator {
     private lateinit var appContext: Context
     private lateinit var store: LocalLibraryStore
     private lateinit var audioManager: AudioManager
+    private lateinit var powerManager: PowerManager
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val speeds = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f)
@@ -56,6 +57,7 @@ object PlaybackCoordinator {
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
     private var tickerJob: Job? = null
+    private var stagedNextTrack: Track? = null
     private var pendingResumeSeekMs: Long = 0L
     private var initialized = false
 
@@ -66,6 +68,7 @@ object PlaybackCoordinator {
             appContext = context.applicationContext
             store = LocalLibraryStore(appContext)
             audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
 
             val savedQueue = store.loadQueueState()
             val allDownloads = store.loadDownloadedTracks()
@@ -132,6 +135,46 @@ object PlaybackCoordinator {
             }
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val newId = mediaItem?.mediaId ?: return
+            if (_ui.value.currentTrack?.id == newId) return
+
+            // Native gapless handoff inside ExoPlayer (works reliably even with screen locked!)
+            val staged = stagedNextTrack?.takeIf { it.id == newId }
+            _ui.update { state ->
+                val existingIdx = state.queue.indexOfFirst { it.id == newId }
+                val matched = staged
+                    ?: (if (existingIdx >= 0) state.queue[existingIdx] else null)
+                    ?: state.similarTracks.firstOrNull { it.id == newId }
+                    ?: state.downloadedTracks.firstOrNull { it.id == newId }
+                    ?: return@update state
+
+                val updatedQueue = if (existingIdx >= 0) {
+                    state.queue
+                } else {
+                    val insertPos = (state.queueIndex + 1).coerceIn(0, state.queue.size)
+                    state.queue.toMutableList().apply { add(insertPos, matched) }
+                }
+                val newIdx = updatedQueue.indexOfFirst { it.id == newId }
+                state.copy(
+                    currentTrack = matched,
+                    queue = updatedQueue,
+                    queueIndex = newIdx,
+                    positionMs = 0L,
+                    durationMs = activePlayer?.duration?.coerceAtLeast(0L) ?: (matched.durationSec * 1000L),
+                    isBuffering = false
+                )
+            }
+
+            stagedNextTrack = null
+            flushStateSync(synchronous = false)
+
+            // Refresh similar feed & stage the next song after this one
+            _ui.value.currentTrack?.let { current ->
+                schedulePrefetchAndStageNext(current, refreshRelated = true)
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             val player = activePlayer ?: return
             _ui.update {
@@ -141,7 +184,7 @@ object PlaybackCoordinator {
                 )
             }
             if (playbackState == Player.STATE_ENDED) {
-                handleTrackEnded()
+                handleTrackEndedFallback()
             }
         }
 
@@ -156,6 +199,7 @@ object PlaybackCoordinator {
     fun attachPlayer(player: ExoPlayer) {
         activePlayer?.removeListener(playerListener)
         activePlayer = player
+        player.repeatMode = if (_ui.value.isLoop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.addListener(playerListener)
 
         val runningMediaId = player.currentMediaItem?.mediaId
@@ -294,110 +338,220 @@ object PlaybackCoordinator {
         ensureServiceConnected()
         playJob?.cancel()
         playJob = engineScope.launch {
-            val offlineEntry = _ui.value.downloadedTracks.firstOrNull { it.id == track.id }
-            val resolvedLocalUri = (track.localUri ?: offlineEntry?.localUri)
-                ?.takeIf { !forceOnlineRefresh && AudioCacheManager.isLocalUriPlayable(appContext, it) }
+            val wakeLock = acquireBriefWakeLock("audiooo:playTrack", 20_000L)
+            try {
+                val offlineEntry = _ui.value.downloadedTracks.firstOrNull { it.id == track.id }
+                val resolvedLocalUri = (track.localUri ?: offlineEntry?.localUri)
+                    ?.takeIf { !forceOnlineRefresh && AudioCacheManager.isLocalUriPlayable(appContext, it) }
 
-            _ui.update { state ->
-                val activePl = state.activePlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
-                val keepPlaylist = !(clearPlaylistIfOutside && activePl != null && activePl.tracks.none { it.id == track.id })
-                val nextPlId = if (keepPlaylist) state.activePlaylistId else null
+                _ui.update { state ->
+                    val activePl = state.activePlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+                    val keepPlaylist = !(clearPlaylistIfOutside && activePl != null && activePl.tracks.none { it.id == track.id })
+                    val nextPlId = if (keepPlaylist) state.activePlaylistId else null
 
-                val existingIdx = state.queue.indexOfFirst { it.id == track.id }
-                val newQueue = when {
-                    existingIdx >= 0 -> state.queue
-                    addToQueueIfMissing -> {
-                        val insertPos = (state.queueIndex + 1).coerceIn(0, state.queue.size)
-                        state.queue.toMutableList().apply { add(insertPos, track) }
-                    }
-                    else -> state.queue
-                }
-                val idx = newQueue.indexOfFirst { it.id == track.id }
-
-                state.copy(
-                    currentTrack = track.copy(localUri = resolvedLocalUri ?: track.localUri),
-                    isBuffering = resolvedLocalUri == null,
-                    activePlaylistId = nextPlId,
-                    queue = newQueue,
-                    queueIndex = idx,
-                    positionMs = resumeFromMs
-                ).also {
-                    store.saveQueueState(it.queue, it.queueIndex, it.activePlaylistId, resumeFromMs, it.speed, it.isLoop)
-                }
-            }
-
-            if (resolvedLocalUri != null) {
-                startPlaybackUri(
-                    track = track.copy(localUri = resolvedLocalUri, isCached = true),
-                    playUri = Uri.parse(resolvedLocalUri),
-                    useCustomCacheKey = false,
-                    resumeFromMs = resumeFromMs
-                )
-                return@launch
-            }
-
-            if (!YouTubeRepository.isOnline(appContext) && !AudioCacheManager.isTrackCached(appContext, track.id)) {
-                _ui.update { it.copy(isBuffering = false) }
-                showToast("Offline — pick a song from Downloads")
-                return@launch
-            }
-
-            runCatching { YouTubeRepository.resolveAudioStream(track, bypassCache = forceOnlineRefresh) }
-                .onSuccess { resolved ->
-                    val updatedTrack = track.copy(
-                        streamUrl = resolved.streamUrl,
-                        streamBitrateKbps = resolved.bitrateKbps,
-                        durationSec = resolved.durationSec,
-                        thumbnailUrl = resolved.thumbnailUrl,
-                        isCached = true
-                    )
-
-                    _ui.update { state ->
-                        val refreshedQueue = state.queue.map {
-                            if (it.id == updatedTrack.id) updatedTrack else it
+                    val existingIdx = state.queue.indexOfFirst { it.id == track.id }
+                    val newQueue = when {
+                        existingIdx >= 0 -> state.queue
+                        addToQueueIfMissing -> {
+                            val insertPos = (state.queueIndex + 1).coerceIn(0, state.queue.size)
+                            state.queue.toMutableList().apply { add(insertPos, track) }
                         }
-                        val refreshedSimilar = if (resolved.relatedTracks.isNotEmpty()) {
-                            resolved.relatedTracks.map { r ->
-                                val dl = state.downloadedTracks.firstOrNull { it.id == r.id }
-                                r.copy(
-                                    isCached = dl != null || AudioCacheManager.isTrackCached(appContext, r.id),
-                                    localUri = dl?.localUri,
-                                    fileSizeBytes = dl?.fileSizeBytes ?: 0L
-                                )
-                            }
-                        } else state.similarTracks
-
-                        state.copy(
-                            currentTrack = updatedTrack,
-                            queue = refreshedQueue,
-                            similarTracks = refreshedSimilar
-                        )
+                        else -> state.queue
                     }
+                    val idx = newQueue.indexOfFirst { it.id == track.id }
 
+                    state.copy(
+                        currentTrack = track.copy(localUri = resolvedLocalUri ?: track.localUri),
+                        isBuffering = resolvedLocalUri == null,
+                        activePlaylistId = nextPlId,
+                        queue = newQueue,
+                        queueIndex = idx,
+                        positionMs = resumeFromMs
+                    ).also {
+                        store.saveQueueState(it.queue, it.queueIndex, it.activePlaylistId, resumeFromMs, it.speed, it.isLoop)
+                    }
+                }
+
+                if (resolvedLocalUri != null) {
+                    val offlineTrack = track.copy(localUri = resolvedLocalUri, isCached = true)
                     startPlaybackUri(
-                        track = updatedTrack,
-                        playUri = Uri.parse(resolved.streamUrl),
-                        useCustomCacheKey = true,
+                        track = offlineTrack,
+                        playUri = Uri.parse(resolvedLocalUri),
+                        useCustomCacheKey = false,
                         resumeFromMs = resumeFromMs
                     )
+                    schedulePrefetchAndStageNext(offlineTrack, refreshRelated = false)
+                    return@launch
+                }
 
-                    prefetchJob?.cancel()
-                    prefetchJob = engineScope.launch {
-                        AudioCacheManager.prefetchTrackWith25MinCap(appContext, updatedTrack, resolved.streamUrl)
-                        prefetchNextCandidate()
-                        val keepIds = buildSet {
-                            _ui.value.queue.forEach { add(it.id) }
-                            pickNextTrackCandidate()?.id?.let(::add)
-                        }
-                        AudioCacheManager.pruneCacheKeeping(appContext, keepIds)
-                        refreshCacheMetrics()
-                    }
-                }
-                .onFailure { err ->
+                if (!YouTubeRepository.isOnline(appContext) && !AudioCacheManager.isTrackCached(appContext, track.id)) {
                     _ui.update { it.copy(isBuffering = false) }
-                    showToast("Play error: ${err.localizedMessage ?: "Network failed"}")
+                    showToast("Offline — pick a song from Downloads")
+                    return@launch
                 }
+
+                runCatching { YouTubeRepository.resolveAudioStream(track, bypassCache = forceOnlineRefresh) }
+                    .onSuccess { resolved ->
+                        val updatedTrack = track.copy(
+                            streamUrl = resolved.streamUrl,
+                            streamBitrateKbps = resolved.bitrateKbps,
+                            durationSec = resolved.durationSec,
+                            thumbnailUrl = resolved.thumbnailUrl,
+                            isCached = true
+                        )
+
+                        _ui.update { state ->
+                            val refreshedQueue = state.queue.map {
+                                if (it.id == updatedTrack.id) updatedTrack else it
+                            }
+                            val refreshedSimilar = if (resolved.relatedTracks.isNotEmpty()) {
+                                resolved.relatedTracks.map { r ->
+                                    val dl = state.downloadedTracks.firstOrNull { it.id == r.id }
+                                    r.copy(
+                                        isCached = dl != null || AudioCacheManager.isTrackCached(appContext, r.id),
+                                        localUri = dl?.localUri,
+                                        fileSizeBytes = dl?.fileSizeBytes ?: 0L
+                                    )
+                                }
+                            } else state.similarTracks
+
+                            state.copy(
+                                currentTrack = updatedTrack,
+                                queue = refreshedQueue,
+                                similarTracks = refreshedSimilar
+                            )
+                        }
+
+                        startPlaybackUri(
+                            track = updatedTrack,
+                            playUri = Uri.parse(resolved.streamUrl),
+                            useCustomCacheKey = true,
+                            resumeFromMs = resumeFromMs
+                        )
+
+                        schedulePrefetchAndStageNext(
+                            currentTrack = updatedTrack,
+                            currentStreamUrl = resolved.streamUrl,
+                            refreshRelated = false
+                        )
+                    }
+                    .onFailure { err ->
+                        _ui.update { it.copy(isBuffering = false) }
+                        showToast("Play error: ${err.localizedMessage ?: "Network failed"}")
+                    }
+            } finally {
+                releaseWakeLockSafely(wakeLock)
+            }
         }
+    }
+
+    private fun schedulePrefetchAndStageNext(
+        currentTrack: Track,
+        currentStreamUrl: String? = null,
+        refreshRelated: Boolean
+    ) {
+        prefetchJob?.cancel()
+        prefetchJob = engineScope.launch {
+            if (!currentStreamUrl.isNullOrBlank()) {
+                AudioCacheManager.prefetchTrackWith25MinCap(appContext, currentTrack, currentStreamUrl)
+            }
+
+            if (refreshRelated && currentTrack.youtubeUrl.isNotBlank() && YouTubeRepository.isOnline(appContext)) {
+                runCatching { YouTubeRepository.resolveAudioStream(currentTrack) }
+                    .onSuccess { res ->
+                        if (res.relatedTracks.isNotEmpty()) {
+                            _ui.update { state ->
+                                state.copy(
+                                    similarTracks = res.relatedTracks.map { r ->
+                                        val dl = state.downloadedTracks.firstOrNull { it.id == r.id }
+                                        r.copy(
+                                            isCached = dl != null || AudioCacheManager.isTrackCached(appContext, r.id),
+                                            localUri = dl?.localUri,
+                                            fileSizeBytes = dl?.fileSizeBytes ?: 0L
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+            }
+
+            stageNextCandidateIntoPlayer()
+
+            val keepIds = buildSet {
+                _ui.value.queue.forEach { add(it.id) }
+                pickNextTrackCandidate()?.id?.let(::add)
+            }
+            AudioCacheManager.pruneCacheKeeping(appContext, keepIds)
+            refreshCacheMetrics()
+        }
+    }
+
+    /**
+     * Resolves & appends the next Queue/Playlist/Auto-Next Similar track directly into ExoPlayer
+     * so background transitions happen gaplessly without waiting for CPU wakeup at STATE_ENDED.
+     */
+    private suspend fun stageNextCandidateIntoPlayer() {
+        val next = pickNextTrackCandidate()
+        val player = activePlayer ?: return
+        if (next == null || _ui.value.isLoop) {
+            clearStagedAfterCurrent(player)
+            stagedNextTrack = null
+            return
+        }
+
+        val offlineEntry = _ui.value.downloadedTracks.firstOrNull { it.id == next.id }
+        val localUri = (next.localUri ?: offlineEntry?.localUri)
+            ?.takeIf { AudioCacheManager.isLocalUriPlayable(appContext, it) }
+
+        if (localUri != null) {
+            val ready = next.copy(localUri = localUri, isCached = true)
+            stagedNextTrack = ready
+            setPlayerUpcomingItem(player, buildMediaItem(ready, Uri.parse(localUri), useCustomCacheKey = false))
+            return
+        }
+
+        if (!YouTubeRepository.isOnline(appContext)) return
+
+        runCatching { YouTubeRepository.resolveAudioStream(next) }
+            .onSuccess { res ->
+                val rich = next.copy(
+                    streamUrl = res.streamUrl,
+                    streamBitrateKbps = res.bitrateKbps,
+                    durationSec = res.durationSec,
+                    thumbnailUrl = res.thumbnailUrl,
+                    isCached = true
+                )
+                AudioCacheManager.prefetchTrackWith25MinCap(appContext, rich, res.streamUrl)
+                // Re-check player is still on the same track before staging
+                val bound = activePlayer ?: return@onSuccess
+                if (bound.currentMediaItem?.mediaId == _ui.value.currentTrack?.id) {
+                    stagedNextTrack = rich
+                    setPlayerUpcomingItem(bound, buildMediaItem(rich, Uri.parse(res.streamUrl), useCustomCacheKey = true))
+                }
+            }
+    }
+
+    private fun setPlayerUpcomingItem(player: ExoPlayer, nextItem: MediaItem) {
+        val curIdx = player.currentMediaItemIndex
+        val nextIdx = curIdx + 1
+        if (nextIdx < player.mediaItemCount && player.getMediaItemAt(nextIdx).mediaId == nextItem.mediaId) {
+            return
+        }
+        clearStagedAfterCurrent(player)
+        player.addMediaItem(nextItem)
+    }
+
+    private fun clearStagedAfterCurrent(player: ExoPlayer) {
+        val removeFrom = (player.currentMediaItemIndex + 1).coerceAtLeast(0)
+        if (removeFrom < player.mediaItemCount) {
+            player.removeMediaItems(removeFrom, player.mediaItemCount)
+        }
+    }
+
+    private fun refreshStagedUpcomingInBackground() {
+        val cur = _ui.value.currentTrack ?: return
+        engineScope.launch { stageNextCandidateIntoPlayer() }
     }
 
     private fun startPlaybackUri(
@@ -430,6 +584,18 @@ object PlaybackCoordinator {
         useCustomCacheKey: Boolean,
         resumeFromMs: Long
     ) {
+        stagedNextTrack = null
+        player.repeatMode = if (_ui.value.isLoop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        player.setMediaItem(buildMediaItem(track, playUri, useCustomCacheKey))
+        if (resumeFromMs > 1500L) {
+            player.seekTo(resumeFromMs)
+        }
+        player.setPlaybackSpeed(_ui.value.speed)
+        player.prepare()
+        player.play()
+    }
+
+    private fun buildMediaItem(track: Track, playUri: Uri, useCustomCacheKey: Boolean): MediaItem {
         val builder = MediaItem.Builder()
             .setMediaId(track.id)
             .setUri(playUri)
@@ -443,25 +609,7 @@ object PlaybackCoordinator {
         if (useCustomCacheKey) {
             builder.setCustomCacheKey(AudioCacheManager.cacheKeyFor(track.id))
         }
-        player.setMediaItem(builder.build())
-        if (resumeFromMs > 1500L) {
-            player.seekTo(resumeFromMs)
-        }
-        player.setPlaybackSpeed(_ui.value.speed)
-        player.prepare()
-        player.play()
-    }
-
-    private suspend fun prefetchNextCandidate() {
-        val next = pickNextTrackCandidate() ?: return
-        if (!next.localUri.isNullOrBlank()) return
-        if (AudioCacheManager.isTrackCached(appContext, next.id)) return
-        if (!YouTubeRepository.isOnline(appContext)) return
-        runCatching { YouTubeRepository.resolveAudioStream(next) }
-            .onSuccess { res ->
-                val rich = next.copy(streamBitrateKbps = res.bitrateKbps, durationSec = res.durationSec)
-                AudioCacheManager.prefetchTrackWith25MinCap(appContext, rich, res.streamUrl)
-            }
+        return builder.build()
     }
 
     private fun pickNextTrackCandidate(): Track? {
@@ -503,17 +651,31 @@ object PlaybackCoordinator {
         return null
     }
 
-    private fun handleTrackEnded() {
+    private fun handleTrackEndedFallback() {
         val state = _ui.value
         if (state.isLoop) {
             activePlayer?.seekTo(0L)
             activePlayer?.play()
-            showToast("Looping track")
             return
         }
         val next = pickNextTrackCandidate()
         if (next != null) {
             playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
+        }
+    }
+
+    private fun acquireBriefWakeLock(tag: String, timeoutMs: Long): PowerManager.WakeLock? {
+        return runCatching {
+            powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+                setReferenceCounted(false)
+                acquire(timeoutMs)
+            }
+        }.getOrNull()
+    }
+
+    private fun releaseWakeLockSafely(wl: PowerManager.WakeLock?) {
+        runCatching {
+            if (wl != null && wl.isHeld) wl.release()
         }
     }
 
@@ -530,6 +692,11 @@ object PlaybackCoordinator {
     }
 
     fun nextTrack() {
+        val player = activePlayer
+        if (player != null && player.hasNextMediaItem()) {
+            player.seekToNextMediaItem()
+            return
+        }
         val next = pickNextTrackCandidate()
         if (next != null) {
             playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
@@ -584,8 +751,10 @@ object PlaybackCoordinator {
 
     fun toggleLoop() {
         val next = !_ui.value.isLoop
+        activePlayer?.repeatMode = if (next) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         _ui.update { it.copy(isLoop = next) }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
         showToast(if (next) "Loop: ON" else "Loop: OFF")
     }
 
@@ -593,6 +762,7 @@ object PlaybackCoordinator {
         val next = if (_ui.value.orderMode == OrderMode.IN_ORDER) OrderMode.RANDOM else OrderMode.IN_ORDER
         store.saveOrderMode(next)
         _ui.update { it.copy(orderMode = next) }
+        refreshStagedUpcomingInBackground()
         showToast(if (next == OrderMode.RANDOM) "Shuffle: ON" else "Order: Sequential")
     }
 
@@ -600,6 +770,7 @@ object PlaybackCoordinator {
         val next = !_ui.value.autoNextSimilar
         store.saveAutoSimilar(next)
         _ui.update { it.copy(autoNextSimilar = next) }
+        refreshStagedUpcomingInBackground()
         showToast(if (next) "Auto-Next Similar: ON" else "Auto-Next Similar: OFF")
     }
 
@@ -619,9 +790,10 @@ object PlaybackCoordinator {
     fun addToQueue(track: Track) {
         _ui.update { state ->
             if (state.queue.any { it.id == track.id }) state
-            else state.copy(queue = state.queue + track).also { flushStateSync(synchronous = false) }
+            else state.copy(queue = state.queue + track)
         }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
         showToast("Added to Queue")
     }
 
@@ -636,6 +808,7 @@ object PlaybackCoordinator {
             state.copy(queue = mutable, queueIndex = newIdx)
         }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
     }
 
     fun removeFromQueue(index: Int) {
@@ -646,6 +819,7 @@ object PlaybackCoordinator {
             state.copy(queue = mutable, queueIndex = newIdx)
         }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
     }
 
     fun clearQueueKeepingCurrent() {
@@ -656,6 +830,7 @@ object PlaybackCoordinator {
             state.copy(queue = nextQueue, queueIndex = nextIdx, activePlaylistId = null)
         }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
         showToast("Cleared up-next queue")
     }
 
@@ -710,6 +885,7 @@ object PlaybackCoordinator {
     fun switchToRadioMode() {
         _ui.update { it.copy(activePlaylistId = null) }
         flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
         showToast("Radio: Similar Auto-Next")
     }
 
