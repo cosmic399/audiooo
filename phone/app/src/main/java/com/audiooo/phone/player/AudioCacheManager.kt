@@ -17,6 +17,8 @@ import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import coil.annotation.ExperimentalCoilApi
+import coil.imageLoader
 import com.audiooo.phone.data.OkHttpDownloader
 import com.audiooo.phone.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +36,7 @@ data class DownloadedFileResult(
 @OptIn(UnstableApi::class)
 object AudioCacheManager {
 
-    private const val MAX_CACHE_BYTES = 512L * 1024L * 1024L // 512 MB LRU disk cache
+    private const val MAX_CACHE_BYTES = 150L * 1024L * 1024L // 150 MB LRU disk cap for ephemeral streams
     private const val MAX_PREFETCH_SECONDS = 1500L // 25-minute cap for long tracks
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -74,6 +76,51 @@ object AudioCacheManager {
         val cachedBytes = runCatching { getCache(context).getCachedBytes(key, 0L, 64L * 1024L) }
             .getOrDefault(0L)
         return cachedBytes > 0L
+    }
+
+    @kotlin.OptIn(ExperimentalCoilApi::class)
+    fun getEphemeralCacheBytes(context: Context): Long {
+        val mediaBytes = runCatching { getCache(context).cacheSpace }.getOrDefault(0L)
+        val imageBytes = runCatching { context.applicationContext.imageLoader.diskCache?.size ?: 0L }
+            .getOrDefault(0L)
+        return mediaBytes + imageBytes
+    }
+
+    /**
+     * Deletes cached stream chunks for tracks no longer needed (not in active queue/up-next).
+     */
+    suspend fun pruneCacheKeeping(context: Context, keepTrackIds: Set<String>) = withContext(Dispatchers.IO) {
+        val keepKeys = keepTrackIds.map { cacheKeyFor(it) }.toSet()
+        val cache = getCache(context)
+        val existingKeys = runCatching { cache.keys.toSet() }.getOrDefault(emptySet())
+        existingKeys.forEach { key ->
+            if (key !in keepKeys) {
+                runCatching { cache.removeResource(key) }
+            }
+        }
+    }
+
+    /**
+     * Cleans unneeded ephemeral streaming + image disk cache (never touches saved offline files in Music/Audiooo).
+     */
+    @kotlin.OptIn(ExperimentalCoilApi::class)
+    suspend fun clearEphemeralCache(
+        context: Context,
+        preserveTrackIds: Set<String> = emptySet()
+    ) = withContext(Dispatchers.IO) {
+        val preserveKeys = preserveTrackIds.map { cacheKeyFor(it) }.toSet()
+        val cache = getCache(context)
+        val keys = runCatching { cache.keys.toSet() }.getOrDefault(emptySet())
+        keys.forEach { key ->
+            if (key !in preserveKeys) {
+                runCatching { cache.removeResource(key) }
+            }
+        }
+        runCatching {
+            val loader = context.applicationContext.imageLoader
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+        }
     }
 
     fun isLocalUriPlayable(context: Context, localUri: String?): Boolean {

@@ -1,5 +1,8 @@
 package com.audiooo.phone.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.audiooo.phone.model.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -10,16 +13,41 @@ import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 object YouTubeRepository {
 
+    private const val STREAM_TTL_MS = 3L * 60L * 60L * 1000L // 3h in-memory stream URL cache
+
+    private data class CachedEntry(
+        val resolved: ResolvedStream,
+        val fetchedAtMs: Long
+    )
+
     private val initialized = AtomicBoolean(false)
+    private val streamCache = ConcurrentHashMap<String, CachedEntry>()
 
     fun ensureInitialized() {
         if (initialized.compareAndSet(false, true)) {
             NewPipe.init(OkHttpDownloader.getInstance(), Localization("en", "US"))
         }
+    }
+
+    fun isOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    fun evictStream(trackId: String) {
+        streamCache.remove(trackId)
+    }
+
+    fun clearMemoryStreamCache() {
+        streamCache.clear()
     }
 
     suspend fun search(query: String, limit: Int = 18): List<Track> = withContext(Dispatchers.IO) {
@@ -34,18 +62,19 @@ object YouTubeRepository {
             .map { it.toTrack() }
     }
 
-    suspend fun getSimilarTracks(youtubeUrl: String, limit: Int = 15): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun resolveAudioStream(
+        track: Track,
+        bypassCache: Boolean = false
+    ): ResolvedStream = withContext(Dispatchers.IO) {
         ensureInitialized()
-        val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, youtubeUrl)
-        streamInfo.relatedItems
-            .filterIsInstance<StreamInfoItem>()
-            .filter { it.duration > 0 }
-            .take(limit)
-            .map { it.toTrack() }
-    }
 
-    suspend fun resolveAudioStream(track: Track): ResolvedStream = withContext(Dispatchers.IO) {
-        ensureInitialized()
+        if (!bypassCache) {
+            val cached = streamCache[track.id]
+            if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < STREAM_TTL_MS) {
+                return@withContext cached.resolved
+            }
+        }
+
         val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, track.youtubeUrl)
 
         val candidates = streamInfo.audioStreams
@@ -76,7 +105,9 @@ object YouTubeRepository {
             durationSec = streamInfo.duration.takeIf { it > 0 } ?: track.durationSec,
             thumbnailUrl = bestThumb,
             relatedTracks = related
-        )
+        ).also {
+            streamCache[track.id] = CachedEntry(it, System.currentTimeMillis())
+        }
     }
 
     fun extractVideoId(url: String): String {

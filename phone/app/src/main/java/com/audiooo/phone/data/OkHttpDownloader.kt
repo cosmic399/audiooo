@@ -1,5 +1,6 @@
 package com.audiooo.phone.data
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -16,12 +17,28 @@ class OkHttpDownloader private constructor() : Downloader() {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(5, 3, TimeUnit.MINUTES))
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
     @Throws(IOException::class, ReCaptchaException::class)
     override fun execute(request: Request): Response {
+        var lastError: IOException? = null
+        repeat(2) { attempt ->
+            try {
+                return executeOnce(request)
+            } catch (e: ReCaptchaException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt == 1) throw e
+            }
+        }
+        throw lastError ?: IOException("Unknown network error")
+    }
+
+    private fun executeOnce(request: Request): Response {
         val method = request.httpMethod()
         val url = request.url()
         val headers = request.headers()

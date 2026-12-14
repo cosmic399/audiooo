@@ -11,7 +11,10 @@ import org.json.JSONObject
 data class SavedQueueState(
     val queue: List<Track>,
     val queueIndex: Int,
-    val activePlaylistId: String?
+    val activePlaylistId: String?,
+    val positionMs: Long,
+    val speed: Float,
+    val isLoop: Boolean
 )
 
 class LocalLibraryStore(context: Context) {
@@ -44,20 +47,32 @@ class LocalLibraryStore(context: Context) {
             .getOrDefault(OrderMode.IN_ORDER)
     }
 
-    fun saveQueueState(queue: List<Track>, queueIndex: Int, activePlaylistId: String?) {
+    fun saveQueueState(
+        queue: List<Track>,
+        queueIndex: Int,
+        activePlaylistId: String?,
+        positionMs: Long = 0L,
+        speed: Float = 1.0f,
+        isLoop: Boolean = false,
+        synchronous: Boolean = false
+    ) {
         val obj = JSONObject().apply {
             put("queueIndex", queueIndex)
             put("activePlaylistId", activePlaylistId ?: "")
+            put("positionMs", positionMs.coerceAtLeast(0L))
+            put("speed", speed.toDouble())
+            put("isLoop", isLoop)
             val arr = JSONArray()
             queue.forEach { arr.put(it.toJson()) }
             put("queue", arr)
         }
-        prefs.edit().putString(KEY_QUEUE_STATE, obj.toString()).apply()
+        val editor = prefs.edit().putString(KEY_QUEUE_STATE, obj.toString())
+        if (synchronous) editor.commit() else editor.apply()
     }
 
     fun loadQueueState(): SavedQueueState {
         val raw = prefs.getString(KEY_QUEUE_STATE, null)
-            ?: return SavedQueueState(emptyList(), -1, null)
+            ?: return SavedQueueState(emptyList(), -1, null, 0L, 1.0f, false)
         return runCatching {
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("queue") ?: JSONArray()
@@ -66,14 +81,18 @@ class LocalLibraryStore(context: Context) {
                 if (it in list.indices) it else if (list.isNotEmpty()) 0 else -1
             }
             val plId = obj.optString("activePlaylistId", "").ifBlank { null }
-            SavedQueueState(list, idx, plId)
-        }.getOrElse { SavedQueueState(emptyList(), -1, null) }
+            val posMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            val spd = obj.optDouble("speed", 1.0).toFloat().coerceIn(1.0f, 2.5f)
+            val loop = obj.optBoolean("isLoop", false)
+            SavedQueueState(list, idx, plId, posMs, spd, loop)
+        }.getOrElse { SavedQueueState(emptyList(), -1, null, 0L, 1.0f, false) }
     }
 
-    fun saveDownloadedTracks(tracks: List<Track>) {
+    fun saveDownloadedTracks(tracks: List<Track>, synchronous: Boolean = false) {
         val arr = JSONArray()
         tracks.forEach { arr.put(it.toJson()) }
-        prefs.edit().putString(KEY_DOWNLOADED_TRACKS, arr.toString()).apply()
+        val editor = prefs.edit().putString(KEY_DOWNLOADED_TRACKS, arr.toString())
+        if (synchronous) editor.commit() else editor.apply()
     }
 
     fun loadDownloadedTracks(): List<Track> {
@@ -84,7 +103,7 @@ class LocalLibraryStore(context: Context) {
         }.getOrElse { emptyList() }
     }
 
-    fun savePlaylists(playlists: List<Playlist>) {
+    fun savePlaylists(playlists: List<Playlist>, synchronous: Boolean = false) {
         val arr = JSONArray()
         playlists.forEach { pl ->
             val obj = JSONObject()
@@ -95,7 +114,8 @@ class LocalLibraryStore(context: Context) {
             obj.put("tracks", tracksArr)
             arr.put(obj)
         }
-        prefs.edit().putString(KEY_PLAYLISTS, arr.toString()).apply()
+        val editor = prefs.edit().putString(KEY_PLAYLISTS, arr.toString())
+        if (synchronous) editor.commit() else editor.apply()
     }
 
     fun loadPlaylists(): List<Playlist> {
