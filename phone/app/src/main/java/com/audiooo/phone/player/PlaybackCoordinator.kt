@@ -785,9 +785,6 @@ object PlaybackCoordinator {
 
     fun setFeedTab(tab: FeedTab) {
         _ui.update { it.copy(activeFeedTab = tab) }
-        if (tab == FeedTab.DOWNLOADS) {
-            refreshCacheMetrics()
-        }
     }
 
     fun addToQueue(track: Track) {
@@ -865,6 +862,35 @@ object PlaybackCoordinator {
             state.copy(playlists = updated, trackForPlaylistPicker = null)
         }
         showToast("Added to playlist")
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        _ui.update { state ->
+            val updated = state.playlists.map { pl ->
+                if (pl.id == playlistId) {
+                    pl.copy(tracks = pl.tracks.filter { it.id != trackId })
+                } else pl
+            }
+            store.savePlaylists(updated)
+            state.copy(playlists = updated)
+        }
+        refreshStagedUpcomingInBackground()
+        showToast("Removed from playlist")
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        _ui.update { state ->
+            val next = state.playlists.filter { it.id != playlistId }
+            store.savePlaylists(next)
+            state.copy(
+                playlists = next,
+                activePlaylistId = if (state.activePlaylistId == playlistId) null else state.activePlaylistId,
+                expandedPlaylistId = if (state.expandedPlaylistId == playlistId) null else state.expandedPlaylistId
+            )
+        }
+        flushStateSync(synchronous = false)
+        refreshStagedUpcomingInBackground()
+        showToast("Playlist deleted")
     }
 
     fun startPlaylist(playlist: Playlist, startIndex: Int = 0) {
@@ -966,14 +992,30 @@ object PlaybackCoordinator {
     }
 
     fun deleteDownloadedTrack(track: Track) {
+        deleteDownloadedTracks(setOf(track.id))
+    }
+
+    fun deleteDownloadedTracks(trackIds: Set<String>) {
+        if (trackIds.isEmpty()) return
         engineScope.launch {
-            AudioCacheManager.deleteLocalFile(appContext, track.localUri)
+            val toDelete = _ui.value.downloadedTracks.filter { it.id in trackIds }
+            toDelete.forEach { AudioCacheManager.deleteLocalFile(appContext, it.localUri) }
             _ui.update { state ->
-                val next = state.downloadedTracks.filter { it.id != track.id }
+                val next = state.downloadedTracks.filter { it.id !in trackIds }
                 store.saveDownloadedTracks(next)
-                state.copy(downloadedTracks = next)
+                state.copy(
+                    downloadedTracks = next,
+                    currentTrack = state.currentTrack?.let { cur ->
+                        if (cur.id in trackIds) cur.copy(localUri = null, fileSizeBytes = 0L) else cur
+                    },
+                    queue = state.queue.map { t ->
+                        if (t.id in trackIds) t.copy(localUri = null, fileSizeBytes = 0L) else t
+                    }
+                )
             }
-            showToast("Removed from Downloads")
+            flushStateSync(synchronous = false)
+            val count = toDelete.size
+            showToast(if (count == 1) "Removed 1 download" else "Removed $count downloads")
         }
     }
 
@@ -998,8 +1040,11 @@ object PlaybackCoordinator {
         }
     }
 
-    fun openSearch(open: Boolean) { _ui.update { it.copy(isSearchOpen = open, isAiOpen = false) } }
-    fun openAi(open: Boolean) { _ui.update { it.copy(isAiOpen = open, isSearchOpen = false) } }
+    fun openSearch(open: Boolean) { _ui.update { it.copy(isSearchOpen = open, isAiOpen = false, isDownloadsOpen = false) } }
+    fun openAi(open: Boolean) { _ui.update { it.copy(isAiOpen = open, isSearchOpen = false, isDownloadsOpen = false) } }
+    fun openDownloads(open: Boolean) {
+        _ui.update { it.copy(isDownloadsOpen = open, isSearchOpen = false, isAiOpen = false) }
+    }
     fun selectTrackForAction(track: Track?) { _ui.update { it.copy(selectedTrackForAction = track) } }
     fun openPlaylistPickerFor(track: Track?) { _ui.update { it.copy(trackForPlaylistPicker = track) } }
 

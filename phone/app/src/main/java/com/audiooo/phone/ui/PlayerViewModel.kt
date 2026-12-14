@@ -38,6 +38,7 @@ data class PlayerUiState(
     val isSearching: Boolean = false,
     val isSearchOpen: Boolean = false,
     val isAiOpen: Boolean = false,
+    val isDownloadsOpen: Boolean = false,
     val selectedTrackForAction: Track? = null,
     val trackForPlaylistPicker: Track? = null,
     val toastMessage: String? = null,
@@ -84,15 +85,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun createPlaylist(name: String) = PlaybackCoordinator.createPlaylist(name)
     fun togglePlaylistExpanded(playlistId: String) = PlaybackCoordinator.togglePlaylistExpanded(playlistId)
     fun addTrackToPlaylist(track: Track, playlistId: String) = PlaybackCoordinator.addTrackToPlaylist(track, playlistId)
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) =
+        PlaybackCoordinator.removeTrackFromPlaylist(playlistId, trackId)
+    fun deletePlaylist(playlistId: String) = PlaybackCoordinator.deletePlaylist(playlistId)
     fun startPlaylist(playlist: Playlist, startIndex: Int = 0) = PlaybackCoordinator.startPlaylist(playlist, startIndex)
     fun switchToRadioMode() = PlaybackCoordinator.switchToRadioMode()
     fun downloadCurrentOrTrack(track: Track? = ui.value.currentTrack) = PlaybackCoordinator.downloadCurrentOrTrack(track)
     fun cancelDownload(trackId: String) = PlaybackCoordinator.cancelDownload(trackId)
     fun deleteDownloadedTrack(track: Track) = PlaybackCoordinator.deleteDownloadedTrack(track)
+    fun deleteDownloadedTracks(trackIds: Set<String>) = PlaybackCoordinator.deleteDownloadedTracks(trackIds)
     fun clearCacheNow() = PlaybackCoordinator.clearEphemeralCacheNow()
     fun searchYouTube(query: String) = PlaybackCoordinator.searchYouTube(query)
     fun openSearch(open: Boolean) = PlaybackCoordinator.openSearch(open)
     fun openAi(open: Boolean) = PlaybackCoordinator.openAi(open)
+    fun openDownloads(open: Boolean) = PlaybackCoordinator.openDownloads(open)
     fun selectTrackForAction(track: Track?) = PlaybackCoordinator.selectTrackForAction(track)
     fun openPlaylistPickerFor(track: Track?) = PlaybackCoordinator.openPlaylistPickerFor(track)
     fun sendNekoPrompt(raw: String) = PlaybackCoordinator.sendNekoPrompt(raw)

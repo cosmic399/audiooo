@@ -11,6 +11,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
@@ -42,6 +44,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,8 +81,8 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
     val state by viewModel.ui.collectAsState()
     val colors = remember(state.themeMode) { colorsFor(state.themeMode) }
     var dragAccum by remember { mutableFloatStateOf(0f) }
+    var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
 
     Box(
         modifier = Modifier
@@ -107,10 +110,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                 state = state,
                 colors = colors,
                 onToggleMode = { viewModel.switchToRadioMode() },
-                onOpenDownloads = {
-                    viewModel.setFeedTab(FeedTab.DOWNLOADS)
-                    scope.launch { listState.animateScrollToItem(1) }
-                },
+                onOpenDownloads = { viewModel.openDownloads(true) },
                 onToggleTheme = { viewModel.toggleTheme() }
             )
 
@@ -224,101 +224,6 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         }
                     }
 
-                    FeedTab.DOWNLOADS -> {
-                        item(key = "downloads_header") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 18.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Download/Audiooo • ${state.downloadedTracks.size} offline",
-                                    color = colors.neonGreen,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                        }
-
-                        // Show active downloads at the top if any are in flight
-                        items(state.downloadingIds.entries.toList(), key = { "dl_active_${it.key}" }) { (id, pct) ->
-                            val title = state.similarTracks.firstOrNull { it.id == id }?.title
-                                ?: state.searchResults.firstOrNull { it.id == id }?.title
-                                ?: state.currentTrack?.takeIf { it.id == id }?.title
-                                ?: "Downloading..."
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 18.dp, vertical = 4.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(colors.surface)
-                                    .border(1.dp, colors.neonGreen.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = title,
-                                    color = colors.textPrimary,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${(pct * 100).toInt()}%",
-                                        color = colors.neonGreen,
-                                        fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.surfaceElevated)
-                                            .border(1.dp, colors.neonPink.copy(alpha = 0.65f), CircleShape)
-                                            .clickable { viewModel.cancelDownload(id) }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = "✕ Cancel",
-                                            color = colors.neonPink,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (state.downloadedTracks.isEmpty() && state.downloadingIds.isEmpty()) {
-                            item {
-                                Text(
-                                    text = "No downloaded songs yet. Tap ↓ on any song to save it to Download/Audiooo for offline playback.",
-                                    color = colors.textMuted,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
-                                )
-                            }
-                        } else {
-                            items(state.downloadedTracks, key = { "dl_${it.id}" }) { track ->
-                                DownloadedSongRow(
-                                    track = track,
-                                    isCurrent = track.id == state.currentTrack?.id,
-                                    colors = colors,
-                                    onClick = { viewModel.selectTrackForAction(track) },
-                                    onDelete = { viewModel.deleteDownloadedTrack(track) }
-                                )
-                            }
-                        }
-                    }
-
                     FeedTab.PLAYLISTS -> {
                         item(key = "new_playlist_row") {
                             CreatePlaylistRow(
@@ -335,12 +240,30 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                 colors = colors,
                                 onToggleExpand = { viewModel.togglePlaylistExpanded(pl.id) },
                                 onPlayAll = { viewModel.startPlaylist(pl, 0) },
-                                onTrackClick = { idx -> viewModel.startPlaylist(pl, idx) }
+                                onDeletePlaylist = { playlistToDelete = pl },
+                                onTrackClick = { idx -> viewModel.startPlaylist(pl, idx) },
+                                onRemoveTrack = { trackId -> viewModel.removeTrackFromPlaylist(pl.id, trackId) }
                             )
                         }
                     }
                 }
             }
+        }
+
+        // Dedicated Downloads Folder Overlay (from top menu ↓ button)
+        AnimatedVisibility(
+            visible = state.isDownloadsOpen,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut()
+        ) {
+            DownloadsOverlayScreen(
+                state = state,
+                colors = colors,
+                onTrackTap = { viewModel.selectTrackForAction(it) },
+                onCancelDownload = { viewModel.cancelDownload(it) },
+                onDeleteSelected = { ids -> viewModel.deleteDownloadedTracks(ids) },
+                onClose = { viewModel.openDownloads(false) }
+            )
         }
 
         // Swipe-Left Search Overlay (Session Preserved)
@@ -480,6 +403,31 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                     }
                 }
             }
+        }
+
+        // Playlist Delete Confirmation Dialog
+        playlistToDelete?.let { pl ->
+            AlertDialog(
+                onDismissRequest = { playlistToDelete = null },
+                containerColor = colors.surface,
+                titleContentColor = colors.textPrimary,
+                textContentColor = colors.textMuted,
+                title = { Text("Delete \"${pl.name}\"?") },
+                text = { Text("This deletes the playlist (${pl.tracks.size} tracks). Downloaded offline files remain untouched.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.deletePlaylist(pl.id)
+                        playlistToDelete = null
+                    }) {
+                        Text("Delete", color = colors.neonPink, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { playlistToDelete = null }) {
+                        Text("Cancel", color = colors.textPrimary)
+                    }
+                }
+            )
         }
 
         // Subtle Floating Toast
@@ -926,11 +874,6 @@ private fun FeedTabHeader(
                 }
             }
             item {
-                TabChip("Downloads (${state.downloadedTracks.size})", state.activeFeedTab == FeedTab.DOWNLOADS, colors.neonGreen, colors) {
-                    onSelectTab(FeedTab.DOWNLOADS)
-                }
-            }
-            item {
                 TabChip("Playlists", state.activeFeedTab == FeedTab.PLAYLISTS, colors.neonYellow, colors) {
                     onSelectTab(FeedTab.PLAYLISTS)
                 }
@@ -1089,9 +1032,11 @@ private fun QueueSongRow(
 private fun DownloadedSongRow(
     track: Track,
     isCurrent: Boolean,
+    isMultiSelectMode: Boolean,
+    isSelected: Boolean,
     colors: AudioooColors,
     onClick: () -> Unit,
-    onDelete: () -> Unit
+    onLongClick: () -> Unit
 ) {
     val sizeMb = if (track.fileSizeBytes > 0L) {
         " • %.1f MB".format(track.fileSizeBytes / (1024.0 * 1024.0))
@@ -1100,15 +1045,22 @@ private fun DownloadedSongRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 4.dp)
+            .padding(vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.surface)
+            .background(if (isSelected) colors.surfaceElevated else colors.surface)
             .border(
                 1.dp,
-                if (isCurrent) colors.neonGreen.copy(alpha = 0.75f) else Color.Transparent,
+                when {
+                    isSelected -> colors.neonPink
+                    isCurrent -> colors.neonGreen.copy(alpha = 0.75f)
+                    else -> Color.Transparent
+                },
                 RoundedCornerShape(12.dp)
             )
-            .clickable { onClick() }
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1133,14 +1085,178 @@ private fun DownloadedSongRow(
             )
         }
 
-        Text(
-            text = "✕",
-            color = colors.textMuted,
-            fontSize = 14.sp,
-            modifier = Modifier
-                .clickable { onDelete() }
-                .padding(8.dp)
-        )
+        if (isMultiSelectMode) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) colors.neonPink else Color.Transparent)
+                    .border(
+                        1.5.dp,
+                        if (isSelected) colors.neonPink else colors.textMuted,
+                        CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Text(
+                        text = "✓",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadsOverlayScreen(
+    state: PlayerUiState,
+    colors: AudioooColors,
+    onTrackTap: (Track) -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onDeleteSelected: (Set<String>) -> Unit,
+    onClose: () -> Unit
+) {
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+    val inMultiSelect = selectedIds.isNotEmpty()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.bgBase)
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = if (inMultiSelect) "${selectedIds.size} selected" else "Downloads",
+                    color = colors.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (inMultiSelect) "Tap songs to select/unselect" else "Download/Audiooo • ${state.downloadedTracks.size} offline",
+                    color = colors.neonGreen,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            if (inMultiSelect) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MinimalPill("All", colors.neonBlue, colors) {
+                        selectedIds = state.downloadedTracks.map { it.id }.toSet()
+                    }
+                    MinimalPill("Delete", colors.neonPink, colors) {
+                        onDeleteSelected(selectedIds)
+                        selectedIds = emptySet()
+                    }
+                    MinimalPill("Cancel", colors.textMuted, colors) {
+                        selectedIds = emptySet()
+                    }
+                }
+            } else {
+                MinimalPill("Done", colors.textPrimary, colors) { onClose() }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            // In-flight downloads with 1-tap cancel
+            items(state.downloadingIds.entries.toList(), key = { "dl_active_${it.key}" }) { (id, pct) ->
+                val title = state.similarTracks.firstOrNull { it.id == id }?.title
+                    ?: state.searchResults.firstOrNull { it.id == id }?.title
+                    ?: state.currentTrack?.takeIf { it.id == id }?.title
+                    ?: "Downloading..."
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface)
+                        .border(1.dp, colors.neonGreen.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${(pct * 100).toInt()}%",
+                            color = colors.neonGreen,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceElevated)
+                                .border(1.dp, colors.neonPink.copy(alpha = 0.65f), CircleShape)
+                                .clickable { onCancelDownload(id) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "✕ Cancel",
+                                color = colors.neonPink,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.downloadedTracks.isEmpty() && state.downloadingIds.isEmpty()) {
+                item {
+                    Text(
+                        text = "No downloaded songs yet. Tap ↓ on any song to save it to Download/Audiooo.\n\nTip: Long-press any downloaded song later to multi-select and delete.",
+                        color = colors.textMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 20.dp)
+                    )
+                }
+            } else {
+                items(state.downloadedTracks, key = { "dl_${it.id}" }) { track ->
+                    val isSel = track.id in selectedIds
+                    DownloadedSongRow(
+                        track = track,
+                        isCurrent = track.id == state.currentTrack?.id,
+                        isMultiSelectMode = inMultiSelect,
+                        isSelected = isSel,
+                        colors = colors,
+                        onClick = {
+                            if (inMultiSelect) {
+                                selectedIds = if (isSel) selectedIds - track.id else selectedIds + track.id
+                            } else {
+                                onTrackTap(track)
+                            }
+                        },
+                        onLongClick = {
+                            selectedIds = if (isSel) selectedIds - track.id else selectedIds + track.id
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1190,7 +1306,9 @@ private fun PlaylistCard(
     colors: AudioooColors,
     onToggleExpand: () -> Unit,
     onPlayAll: () -> Unit,
-    onTrackClick: (Int) -> Unit
+    onDeletePlaylist: () -> Unit,
+    onTrackClick: (Int) -> Unit,
+    onRemoveTrack: (String) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1225,6 +1343,14 @@ private fun PlaylistCard(
                     .clickable { onPlayAll() }
                     .padding(8.dp)
             )
+            Text(
+                text = "✕",
+                color = colors.textMuted,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clickable { onDeletePlaylist() }
+                    .padding(8.dp)
+            )
         }
 
         if (isExpanded && playlist.tracks.isNotEmpty()) {
@@ -1256,6 +1382,14 @@ private fun PlaylistCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Text(
+                            text = "✕",
+                            color = colors.textMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable { onRemoveTrack(track.id) }
+                                .padding(6.dp)
+                        )
                     }
                 }
             }

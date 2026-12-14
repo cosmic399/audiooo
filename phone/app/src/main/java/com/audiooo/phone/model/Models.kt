@@ -22,7 +22,7 @@ data class Playlist(
 
 enum class AppThemeMode { CYBER, SPOTIFY }
 enum class OrderMode { IN_ORDER, RANDOM }
-enum class FeedTab { SIMILAR, QUEUE, DOWNLOADS, PLAYLISTS }
+enum class FeedTab { SIMILAR, QUEUE, PLAYLISTS }
 
 data class ChatMessage(
     val id: String,
