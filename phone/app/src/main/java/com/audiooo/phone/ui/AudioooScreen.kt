@@ -226,7 +226,6 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
 
                     FeedTab.DOWNLOADS -> {
                         item(key = "downloads_header") {
-                            val cacheMb = "%.1f MB".format(state.ephemeralCacheBytes / (1024.0 * 1024.0))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -235,27 +234,11 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Music/Audiooo • ${state.downloadedTracks.size} offline",
+                                    text = "Download/Audiooo • ${state.downloadedTracks.size} offline",
                                     color = colors.neonGreen,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(colors.surface)
-                                        .border(1.dp, colors.border, CircleShape)
-                                        .clickable { viewModel.clearCacheNow() }
-                                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Cache $cacheMb • Clean",
-                                        color = colors.neonYellow,
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
                             }
                         }
 
@@ -317,7 +300,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         if (state.downloadedTracks.isEmpty() && state.downloadingIds.isEmpty()) {
                             item {
                                 Text(
-                                    text = "No downloaded songs yet. Tap ↓ on any song to save it to Music/Audiooo for offline playback.",
+                                    text = "No downloaded songs yet. Tap ↓ on any song to save it to Download/Audiooo for offline playback.",
                                     color = colors.textMuted,
                                     fontSize = 13.sp,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
@@ -459,7 +442,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                             viewModel.cancelDownload(selected.id)
                         }
                     } else {
-                        ActionSheetButton("↓  Download to Music/Audiooo", colors.neonGreen, colors) {
+                        ActionSheetButton("↓  Download to Download/Audiooo", colors.neonGreen, colors) {
                             viewModel.selectTrackForAction(null)
                             viewModel.downloadCurrentOrTrack(selected)
                         }
@@ -1414,7 +1397,6 @@ private fun NekoAiOverlayScreen(
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
             item { MinimalPill("play synthwave", colors.neonPink, colors) { onSend("play synthwave") } }
             item { MinimalPill("speed 1.5x", colors.neonYellow, colors) { onSend("speed 1.5x") } }
-            item { MinimalPill("clear cache", colors.neonGreen, colors) { onSend("clear cache") } }
             item { MinimalPill("spotify theme", colors.neonGreen, colors) { onSend("spotify theme") } }
             item { MinimalPill("cyber theme", colors.neonBlue, colors) { onSend("cyber theme") } }
         }

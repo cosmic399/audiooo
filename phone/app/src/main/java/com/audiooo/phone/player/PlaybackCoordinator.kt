@@ -1079,11 +1079,11 @@ object PlaybackCoordinator {
             }
             "download" in lower || "save" in lower -> {
                 downloadCurrentOrTrack()
-                appendChat("Downloading current track to Music/Audiooo/.", isUser = false)
+                appendChat("Downloading current track to Download/Audiooo/.", isUser = false)
             }
             else -> {
                 appendChat(
-                    "Try: \"play nightcall\", \"queue turbo killer\", \"speed 1.5x\", \"clear cache\", \"spotify theme\", or \"create playlist Drive\".",
+                    "Try: \"play nightcall\", \"queue turbo killer\", \"speed 1.5x\", \"spotify theme\", or \"create playlist Drive\".",
                     isUser = false
                 )
             }

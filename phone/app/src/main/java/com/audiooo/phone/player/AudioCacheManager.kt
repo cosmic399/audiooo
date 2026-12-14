@@ -227,16 +227,15 @@ object AudioCacheManager {
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val values = ContentValues().apply {
-                            put(MediaStore.Audio.Media.DISPLAY_NAME, uniqueName)
-                            put(MediaStore.Audio.Media.TITLE, track.title)
-                            put(MediaStore.Audio.Media.ARTIST, track.artist)
-                            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                            put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Audiooo")
-                            put(MediaStore.Audio.Media.IS_PENDING, 1)
+                            put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+                            put(MediaStore.Downloads.TITLE, track.title)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Audiooo")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
                         }
                         val resolver = context.contentResolver
-                        val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                            ?: throw IllegalStateException("Could not create MediaStore audio entry")
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IllegalStateException("Could not create MediaStore Downloads entry")
 
                         try {
                             resolver.openOutputStream(uri)?.use { out ->
@@ -255,11 +254,11 @@ object AudioCacheManager {
                             } ?: throw IllegalStateException("Could not open output stream")
 
                             values.clear()
-                            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                            values.put(MediaStore.Downloads.IS_PENDING, 0)
                             resolver.update(uri, values, null, null)
                             onProgress(1f)
                             DownloadedFileResult(
-                                displayPath = "Music/Audiooo/$uniqueName",
+                                displayPath = "Download/Audiooo/$uniqueName",
                                 localUri = uri.toString(),
                                 sizeBytes = written
                             )
@@ -271,7 +270,7 @@ object AudioCacheManager {
                     } else {
                         @Suppress("DEPRECATION")
                         val dir = File(
-                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                             "Audiooo"
                         ).apply { mkdirs() }
                         val outFile = File(dir, uniqueName)

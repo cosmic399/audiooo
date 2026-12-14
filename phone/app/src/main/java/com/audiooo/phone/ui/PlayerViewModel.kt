@@ -44,7 +44,7 @@ data class PlayerUiState(
     val chatMessages: List<ChatMessage> = listOf(
         ChatMessage(
             id = "welcome",
-            text = "Meow! Tell me what to play, adjust speed (1.0x–2.5x), queue tracks, clean cache, switch themes, or make a playlist.",
+            text = "Meow! Tell me what to play, adjust speed (1.0x–2.5x), queue tracks, switch themes, or make a playlist.",
             isUser = false
         )
     )
