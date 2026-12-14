@@ -21,7 +21,11 @@ import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import com.audiooo.phone.data.OkHttpDownloader
 import com.audiooo.phone.model.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
@@ -205,83 +209,102 @@ object AudioCacheManager {
                 .get()
                 .build()
 
-            OkHttpDownloader.getInstance().client.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) {
-                    throw IllegalStateException("Download failed HTTP ${res.code}")
+            val call = OkHttpDownloader.getInstance().client.newCall(req)
+            val jobHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
                 }
-                val body = res.body ?: throw IllegalStateException("Empty audio body")
-                val totalBytes = body.contentLength()
-                var written = 0L
-                val buffer = ByteArray(16 * 1024)
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Audio.Media.DISPLAY_NAME, uniqueName)
-                        put(MediaStore.Audio.Media.TITLE, track.title)
-                        put(MediaStore.Audio.Media.ARTIST, track.artist)
-                        put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                        put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Audiooo")
-                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+            try {
+                call.execute().use { res ->
+                    if (!res.isSuccessful) {
+                        throw IllegalStateException("Download failed HTTP ${res.code}")
                     }
-                    val resolver = context.contentResolver
-                    val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("Could not create MediaStore audio entry")
+                    val body = res.body ?: throw IllegalStateException("Empty audio body")
+                    val totalBytes = body.contentLength()
+                    var written = 0L
+                    val buffer = ByteArray(16 * 1024)
 
-                    try {
-                        resolver.openOutputStream(uri)?.use { out ->
-                            body.byteStream().use { input ->
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    out.write(buffer, 0, read)
-                                    written += read
-                                    if (totalBytes > 0) {
-                                        onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Audio.Media.DISPLAY_NAME, uniqueName)
+                            put(MediaStore.Audio.Media.TITLE, track.title)
+                            put(MediaStore.Audio.Media.ARTIST, track.artist)
+                            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                            put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Audiooo")
+                            put(MediaStore.Audio.Media.IS_PENDING, 1)
+                        }
+                        val resolver = context.contentResolver
+                        val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IllegalStateException("Could not create MediaStore audio entry")
+
+                        try {
+                            resolver.openOutputStream(uri)?.use { out ->
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        currentCoroutineContext().ensureActive()
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        out.write(buffer, 0, read)
+                                        written += read
+                                        if (totalBytes > 0) {
+                                            onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                        }
+                                    }
+                                }
+                            } ?: throw IllegalStateException("Could not open output stream")
+
+                            values.clear()
+                            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                            resolver.update(uri, values, null, null)
+                            onProgress(1f)
+                            DownloadedFileResult(
+                                displayPath = "Music/Audiooo/$uniqueName",
+                                localUri = uri.toString(),
+                                sizeBytes = written
+                            )
+                        } catch (e: Throwable) {
+                            runCatching { resolver.delete(uri, null, null) }
+                            if (e is CancellationException) throw e
+                            throw e
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val dir = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                            "Audiooo"
+                        ).apply { mkdirs() }
+                        val outFile = File(dir, uniqueName)
+                        try {
+                            FileOutputStream(outFile).use { out ->
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        currentCoroutineContext().ensureActive()
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        out.write(buffer, 0, read)
+                                        written += read
+                                        if (totalBytes > 0) {
+                                            onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                        }
                                     }
                                 }
                             }
-                        } ?: throw IllegalStateException("Could not open output stream")
-
-                        values.clear()
-                        values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-                        resolver.update(uri, values, null, null)
-                        onProgress(1f)
-                        DownloadedFileResult(
-                            displayPath = "Music/Audiooo/$uniqueName",
-                            localUri = uri.toString(),
-                            sizeBytes = written
-                        )
-                    } catch (e: Exception) {
-                        runCatching { resolver.delete(uri, null, null) }
-                        throw e
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    val dir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                        "Audiooo"
-                    ).apply { mkdirs() }
-                    val outFile = File(dir, uniqueName)
-                    FileOutputStream(outFile).use { out ->
-                        body.byteStream().use { input ->
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                out.write(buffer, 0, read)
-                                written += read
-                                if (totalBytes > 0) {
-                                    onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
-                                }
-                            }
+                            onProgress(1f)
+                            DownloadedFileResult(
+                                displayPath = outFile.absolutePath,
+                                localUri = Uri.fromFile(outFile).toString(),
+                                sizeBytes = written
+                            )
+                        } catch (e: Throwable) {
+                            runCatching { outFile.delete() }
+                            if (e is CancellationException) throw e
+                            throw e
                         }
                     }
-                    onProgress(1f)
-                    DownloadedFileResult(
-                        displayPath = outFile.absolutePath,
-                        localUri = Uri.fromFile(outFile).toString(),
-                        sizeBytes = written
-                    )
                 }
+            } finally {
+                jobHandle.dispose()
             }
         }
     }

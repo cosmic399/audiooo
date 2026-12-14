@@ -24,6 +24,7 @@ import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import com.audiooo.phone.ui.PlayerUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +38,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(UnstableApi::class)
 object PlaybackCoordinator {
@@ -57,6 +59,7 @@ object PlaybackCoordinator {
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
     private var tickerJob: Job? = null
+    private val downloadJobs = ConcurrentHashMap<String, Job>()
     private var stagedNextTrack: Track? = null
     private var pendingResumeSeekMs: Long = 0L
     private var initialized = false
@@ -889,6 +892,12 @@ object PlaybackCoordinator {
         showToast("Radio: Similar Auto-Next")
     }
 
+    fun cancelDownload(trackId: String) {
+        downloadJobs.remove(trackId)?.cancel()
+        _ui.update { it.copy(downloadingIds = it.downloadingIds - trackId) }
+        showToast("Download cancelled")
+    }
+
     fun downloadCurrentOrTrack(track: Track? = _ui.value.currentTrack) {
         val target = track ?: return
         if (_ui.value.downloadedTracks.any {
@@ -899,54 +908,61 @@ object PlaybackCoordinator {
             return
         }
         if (_ui.value.downloadingIds.containsKey(target.id)) {
-            showToast("Already downloading...")
+            cancelDownload(target.id)
             return
         }
 
-        engineScope.launch {
-            _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to 0f)) }
-            showToast("Downloading \"${target.title}\"...")
+        val job = engineScope.launch {
+            try {
+                _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to 0f)) }
+                showToast("Downloading \"${target.title}\"...")
 
-            val resolved = runCatching { YouTubeRepository.resolveAudioStream(target) }.getOrNull()
-            if (resolved == null) {
-                _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
-                showToast("Could not resolve audio stream")
-                return@launch
-            }
-
-            AudioCacheManager.downloadTrackToMusic(
-                context = appContext,
-                track = target,
-                streamUrl = resolved.streamUrl,
-                extension = resolved.extension,
-                onProgress = { pct ->
-                    _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to pct)) }
+                val resolved = runCatching { YouTubeRepository.resolveAudioStream(target) }.getOrNull()
+                if (resolved == null) {
+                    _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
+                    showToast("Could not resolve audio stream")
+                    return@launch
                 }
-            ).onSuccess { result ->
-                val savedTrack = target.copy(
-                    thumbnailUrl = resolved.thumbnailUrl,
-                    durationSec = resolved.durationSec,
-                    localUri = result.localUri,
-                    fileSizeBytes = result.sizeBytes,
-                    isCached = true
-                )
-                _ui.update { state ->
-                    val nextDownloads = listOf(savedTrack) + state.downloadedTracks.filter { it.id != savedTrack.id }
-                    store.saveDownloadedTracks(nextDownloads)
-                    state.copy(
-                        downloadedTracks = nextDownloads,
-                        downloadingIds = state.downloadingIds - target.id,
-                        currentTrack = if (state.currentTrack?.id == savedTrack.id) savedTrack else state.currentTrack,
-                        queue = state.queue.map { if (it.id == savedTrack.id) savedTrack else it }
+
+                AudioCacheManager.downloadTrackToMusic(
+                    context = appContext,
+                    track = target,
+                    streamUrl = resolved.streamUrl,
+                    extension = resolved.extension,
+                    onProgress = { pct ->
+                        _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to pct)) }
+                    }
+                ).onSuccess { result ->
+                    val savedTrack = target.copy(
+                        thumbnailUrl = resolved.thumbnailUrl,
+                        durationSec = resolved.durationSec,
+                        localUri = result.localUri,
+                        fileSizeBytes = result.sizeBytes,
+                        isCached = true
                     )
+                    _ui.update { state ->
+                        val nextDownloads = listOf(savedTrack) + state.downloadedTracks.filter { it.id != savedTrack.id }
+                        store.saveDownloadedTracks(nextDownloads)
+                        state.copy(
+                            downloadedTracks = nextDownloads,
+                            downloadingIds = state.downloadingIds - target.id,
+                            currentTrack = if (state.currentTrack?.id == savedTrack.id) savedTrack else state.currentTrack,
+                            queue = state.queue.map { if (it.id == savedTrack.id) savedTrack else it }
+                        )
+                    }
+                    flushStateSync(synchronous = false)
+                    showToast("Downloaded to ${result.displayPath}")
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
+                    showToast("Save failed: ${err.localizedMessage ?: "error"}")
                 }
-                flushStateSync(synchronous = false)
-                showToast("Downloaded to ${result.displayPath}")
-            }.onFailure { err ->
+            } finally {
+                downloadJobs.remove(target.id)
                 _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
-                showToast("Save failed: ${err.localizedMessage ?: "error"}")
             }
         }
+        downloadJobs[target.id] = job
     }
 
     fun deleteDownloadedTrack(track: Track) {

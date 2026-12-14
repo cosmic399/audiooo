@@ -157,6 +157,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                     isDownloaded = isDl,
                                     downloadProgress = dlProg,
                                     colors = colors,
+                                    onCancelDownload = { viewModel.cancelDownload(track.id) },
                                     onClick = { viewModel.selectTrackForAction(track) }
                                 )
                             }
@@ -283,13 +284,33 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Text(
-                                    text = "${(pct * 100).toInt()}%",
-                                    color = colors.neonGreen,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${(pct * 100).toInt()}%",
+                                        color = colors.neonGreen,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(colors.surfaceElevated)
+                                            .border(1.dp, colors.neonPink.copy(alpha = 0.65f), CircleShape)
+                                            .clickable { viewModel.cancelDownload(id) }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "✕ Cancel",
+                                            color = colors.neonPink,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -350,6 +371,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                 colors = colors,
                 onSearch = { viewModel.searchYouTube(it) },
                 onTrackTap = { viewModel.selectTrackForAction(it) },
+                onCancelDownload = { viewModel.cancelDownload(it) },
                 onClose = { viewModel.openSearch(false) }
             )
         }
@@ -425,10 +447,16 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         viewModel.selectTrackForAction(null)
                         viewModel.openPlaylistPickerFor(selected)
                     }
+                    val isDownloadingSelected = state.downloadingIds.containsKey(selected.id)
                     if (alreadyDownloaded) {
                         ActionSheetButton("✕  Delete Offline File", colors.neonPink, colors) {
                             viewModel.selectTrackForAction(null)
                             viewModel.deleteDownloadedTrack(selected)
+                        }
+                    } else if (isDownloadingSelected) {
+                        ActionSheetButton("✕  Cancel Download", colors.neonPink, colors) {
+                            viewModel.selectTrackForAction(null)
+                            viewModel.cancelDownload(selected.id)
                         }
                     } else {
                         ActionSheetButton("↓  Download to Music/Audiooo", colors.neonGreen, colors) {
@@ -664,7 +692,7 @@ private fun PlayerDeckSection(
                 track?.let { viewModel.openPlaylistPickerFor(it) }
             }
 
-            // Download circle with live progress ring or ✓ indicator
+            // Download circle with live progress ring + 1-tap cancel or ✓ indicator
             Box(
                 modifier = Modifier
                     .size(36.dp)
@@ -672,18 +700,34 @@ private fun PlayerDeckSection(
                     .background(colors.surface)
                     .border(
                         1.dp,
-                        if (isCurrentDownloaded || currentDownloadProgress != null) colors.neonGreen else colors.border,
+                        when {
+                            currentDownloadProgress != null -> colors.neonPink
+                            isCurrentDownloaded -> colors.neonGreen
+                            else -> colors.border
+                        },
                         CircleShape
                     )
-                    .clickable { viewModel.downloadCurrentOrTrack() },
+                    .clickable {
+                        if (currentDownloadProgress != null && track != null) {
+                            viewModel.cancelDownload(track.id)
+                        } else {
+                            viewModel.downloadCurrentOrTrack()
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 if (currentDownloadProgress != null) {
                     CircularProgressIndicator(
                         progress = { currentDownloadProgress },
-                        color = colors.neonGreen,
+                        color = colors.neonPink,
                         strokeWidth = 2.dp,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = "✕",
+                        color = colors.neonPink,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 } else {
                     Text(
@@ -936,6 +980,7 @@ private fun MinimalSongRow(
     isDownloaded: Boolean,
     downloadProgress: Float?,
     colors: AudioooColors,
+    onCancelDownload: () -> Unit,
     onClick: () -> Unit
 ) {
     Row(
@@ -975,12 +1020,26 @@ private fun MinimalSongRow(
         }
 
         if (downloadProgress != null) {
-            CircularProgressIndicator(
-                progress = { downloadProgress },
-                color = colors.neonGreen,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(18.dp)
-            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable { onCancelDownload() },
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    progress = { downloadProgress },
+                    color = colors.neonPink,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(24.dp)
+                )
+                Text(
+                    text = "✕",
+                    color = colors.neonPink,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -1227,6 +1286,7 @@ private fun SearchOverlayScreen(
     colors: AudioooColors,
     onSearch: (String) -> Unit,
     onTrackTap: (Track) -> Unit,
+    onCancelDownload: (String) -> Unit,
     onClose: () -> Unit
 ) {
     var query by remember(state.searchQuery) { mutableStateOf(state.searchQuery) }
@@ -1291,6 +1351,7 @@ private fun SearchOverlayScreen(
                     isDownloaded = state.downloadedTracks.any { it.id == track.id },
                     downloadProgress = state.downloadingIds[track.id],
                     colors = colors,
+                    onCancelDownload = { onCancelDownload(track.id) },
                     onClick = { onTrackTap(track) }
                 )
             }
