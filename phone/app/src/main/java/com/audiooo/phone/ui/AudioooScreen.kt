@@ -1028,6 +1028,7 @@ private fun QueueSongRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DownloadedSongRow(
     track: Track,
