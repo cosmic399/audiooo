@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -47,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +70,7 @@ import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -75,6 +78,8 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
     val state by viewModel.ui.collectAsState()
     val colors = remember(state.themeMode) { colorsFor(state.themeMode) }
     var dragAccum by remember { mutableFloatStateOf(0f) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     Box(
         modifier = Modifier
@@ -86,9 +91,9 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                     onDragStart = { dragAccum = 0f },
                     onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
                     onDragEnd = {
-                        if (dragAccum < -120f && !state.isSearchOpen) {
+                        if (dragAccum < -130f && !state.isSearchOpen) {
                             viewModel.openSearch(true)
-                        } else if (dragAccum > 120f && state.isSearchOpen) {
+                        } else if (dragAccum > 130f && state.isSearchOpen) {
                             viewModel.openSearch(false)
                         }
                         dragAccum = 0f
@@ -97,18 +102,23 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Minimal Top Header Bar
+            // Top Menu Bar with quick Downloads folder shortcut & Theme switcher
             MinimalTopBar(
                 state = state,
                 colors = colors,
                 onToggleMode = { viewModel.switchToRadioMode() },
+                onOpenDownloads = {
+                    viewModel.setFeedTab(FeedTab.DOWNLOADS)
+                    scope.launch { listState.animateScrollToItem(1) }
+                },
                 onToggleTheme = { viewModel.toggleTheme() }
             )
 
-            // Seamless Single-Page Spotify Scroll (Player + Similar / Queue / Playlists)
+            // Seamless Single-Page Spotify Scroll (Player + Similar / Queue / Downloads / Playlists)
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 32.dp)
+                contentPadding = PaddingValues(bottom = 36.dp)
             ) {
                 item(key = "player_deck") {
                     PlayerDeckSection(
@@ -138,11 +148,14 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                 )
                             }
                         } else {
-                            // Minimalist song rows: clean title + artist only; tap asks Play / Queue / etc.
                             items(state.similarTracks, key = { "sim_${it.id}" }) { track ->
+                                val isDl = state.downloadedTracks.any { it.id == track.id }
+                                val dlProg = state.downloadingIds[track.id]
                                 MinimalSongRow(
                                     track = track,
                                     isCurrent = track.id == state.currentTrack?.id,
+                                    isDownloaded = isDl,
+                                    downloadProgress = dlProg,
                                     colors = colors,
                                     onClick = { viewModel.selectTrackForAction(track) }
                                 )
@@ -154,23 +167,132 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         if (state.queue.isEmpty()) {
                             item {
                                 Text(
-                                    text = "Queue is empty. Tap any song to queue it.",
+                                    text = "Queue is empty. Tap any song to queue or play it.",
                                     color = colors.textMuted,
                                     fontSize = 13.sp,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
                                 )
                             }
                         } else {
-                            itemsIndexed(state.queue, key = { idx, t -> "q_${idx}_${t.id}" }) { index, track ->
+                            if (state.queue.size > 1) {
+                                item(key = "queue_actions") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 18.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Saved automatically across restarts",
+                                            color = colors.textMuted,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                        Text(
+                                            text = "Clear Up-Next",
+                                            color = colors.neonPink,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clickable { viewModel.clearQueueKeepingCurrent() }
+                                                .padding(4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            itemsIndexed(state.queue, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
                                 QueueSongRow(
                                     index = index,
                                     track = track,
                                     isCurrent = index == state.queueIndex,
+                                    isDownloaded = state.downloadedTracks.any { it.id == track.id },
                                     colors = colors,
-                                    onClick = { viewModel.playTrack(track, addToQueueIfMissing = false) },
+                                    onClick = {
+                                        viewModel.playTrack(
+                                            track = track,
+                                            addToQueueIfMissing = false,
+                                            clearPlaylistIfOutside = false
+                                        )
+                                    },
                                     onMoveUp = { viewModel.moveQueueItem(index, -1) },
                                     onMoveDown = { viewModel.moveQueueItem(index, 1) },
                                     onRemove = { viewModel.removeFromQueue(index) }
+                                )
+                            }
+                        }
+                    }
+
+                    FeedTab.DOWNLOADS -> {
+                        item(key = "downloads_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Folder: Music/Audiooo • ${state.downloadedTracks.size} offline",
+                                    color = colors.neonGreen,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+
+                        // Show active downloads at the top if any are in flight
+                        items(state.downloadingIds.entries.toList(), key = { "dl_active_${it.key}" }) { (id, pct) ->
+                            val title = state.similarTracks.firstOrNull { it.id == id }?.title
+                                ?: state.searchResults.firstOrNull { it.id == id }?.title
+                                ?: state.currentTrack?.takeIf { it.id == id }?.title
+                                ?: "Downloading..."
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 4.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.surface)
+                                    .border(1.dp, colors.neonGreen.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = title,
+                                    color = colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${(pct * 100).toInt()}%",
+                                    color = colors.neonGreen,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        if (state.downloadedTracks.isEmpty() && state.downloadingIds.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "No downloaded songs yet. Tap ↓ on any song to save it to Music/Audiooo for offline playback.",
+                                    color = colors.textMuted,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
+                                )
+                            }
+                        } else {
+                            items(state.downloadedTracks, key = { "dl_${it.id}" }) { track ->
+                                DownloadedSongRow(
+                                    track = track,
+                                    isCurrent = track.id == state.currentTrack?.id,
+                                    colors = colors,
+                                    onClick = { viewModel.selectTrackForAction(track) },
+                                    onDelete = { viewModel.deleteDownloadedTrack(track) }
                                 )
                             }
                         }
@@ -184,11 +306,15 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                             )
                         }
                         items(state.playlists, key = { it.id }) { pl ->
-                            PlaylistRow(
+                            val expanded = state.expandedPlaylistId == pl.id
+                            PlaylistCard(
                                 playlist = pl,
                                 isActive = pl.id == state.activePlaylistId,
+                                isExpanded = expanded,
                                 colors = colors,
-                                onPlay = { viewModel.startPlaylist(pl) }
+                                onToggleExpand = { viewModel.togglePlaylistExpanded(pl.id) },
+                                onPlayAll = { viewModel.startPlaylist(pl, 0) },
+                                onTrackClick = { idx -> viewModel.startPlaylist(pl, idx) }
                             )
                         }
                     }
@@ -225,8 +351,9 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        // Minimal Song Action Sheet (Asks Play Now / Queue / + Playlist / Save)
+        // Minimal Song Action Sheet (Asks Play Now / Queue / + Playlist / Save / Delete Offline)
         state.selectedTrackForAction?.let { selected ->
+            val alreadyDownloaded = state.downloadedTracks.any { it.id == selected.id }
             ModalBottomSheet(
                 onDismissRequest = { viewModel.selectTrackForAction(null) },
                 containerColor = colors.surface,
@@ -239,20 +366,35 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = selected.title,
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${selected.artist} • ${formatTime(selected.durationSec * 1000L)}",
-                        color = colors.textMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        TrackThumbnail(
+                            url = selected.thumbnailUrl,
+                            size = 50.dp,
+                            colors = colors
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = selected.title,
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${selected.artist} • ${formatTime(selected.durationSec * 1000L)}",
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     ActionSheetButton("▶  Play Now", colors.neonPink, colors) {
                         viewModel.selectTrackForAction(null)
@@ -266,9 +408,16 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         viewModel.selectTrackForAction(null)
                         viewModel.openPlaylistPickerFor(selected)
                     }
-                    ActionSheetButton("↓  Save Offline (Music/Audiooo)", colors.neonGreen, colors) {
-                        viewModel.selectTrackForAction(null)
-                        viewModel.downloadCurrentOrTrack(selected)
+                    if (alreadyDownloaded) {
+                        ActionSheetButton("✕  Delete Offline File", colors.neonPink, colors) {
+                            viewModel.selectTrackForAction(null)
+                            viewModel.deleteDownloadedTrack(selected)
+                        }
+                    } else {
+                        ActionSheetButton("↓  Download to Music/Audiooo", colors.neonGreen, colors) {
+                            viewModel.selectTrackForAction(null)
+                            viewModel.downloadCurrentOrTrack(selected)
+                        }
                     }
                 }
             }
@@ -333,6 +482,7 @@ private fun MinimalTopBar(
     state: PlayerUiState,
     colors: AudioooColors,
     onToggleMode: () -> Unit,
+    onOpenDownloads: () -> Unit,
     onToggleTheme: () -> Unit
 ) {
     val sourceLabel = state.activePlaylistId?.let { id ->
@@ -353,23 +503,56 @@ private fun MinimalTopBar(
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.clickable { onToggleMode() }
+            modifier = Modifier
+                .weight(1f)
+                .clickable { onToggleMode() },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
 
-        Box(
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(colors.surface)
-                .border(1.dp, colors.border, CircleShape)
-                .clickable { onToggleTheme() }
-                .padding(horizontal = 12.dp, vertical = 5.dp)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (state.themeMode == AppThemeMode.CYBER) "◐ CYBER" else "◐ SPOTIFY",
-                color = colors.textPrimary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            // Menu shortcut to Downloaded Songs folder
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .border(
+                        1.dp,
+                        if (state.downloadedTracks.isNotEmpty() || state.downloadingIds.isNotEmpty())
+                            colors.neonGreen.copy(alpha = 0.6f)
+                        else colors.border,
+                        CircleShape
+                    )
+                    .clickable { onOpenDownloads() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = "↓ ${state.downloadedTracks.size}",
+                    color = colors.neonGreen,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .border(1.dp, colors.border, CircleShape)
+                    .clickable { onToggleTheme() }
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = if (state.themeMode == AppThemeMode.CYBER) "◐ CYBER" else "◐ SPOTIFY",
+                    color = colors.textPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
     }
 }
@@ -381,6 +564,9 @@ private fun PlayerDeckSection(
     viewModel: PlayerViewModel
 ) {
     val track = state.currentTrack
+    val isCurrentDownloaded = track != null && state.downloadedTracks.any { it.id == track.id }
+    val currentDownloadProgress = track?.let { state.downloadingIds[it.id] }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -449,8 +635,8 @@ private fun PlayerDeckSection(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = track?.artist ?: "On-Device YouTube Audio",
-                    color = colors.textMuted,
+                    text = if (isCurrentDownloaded) "${track?.artist ?: ""} • Offline" else track?.artist ?: "On-Device YouTube Audio",
+                    color = if (isCurrentDownloaded) colors.neonGreen else colors.textMuted,
                     fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -460,18 +646,57 @@ private fun PlayerDeckSection(
             CircleActionIcon(text = "+", colors = colors) {
                 track?.let { viewModel.openPlaylistPickerFor(it) }
             }
-            CircleActionIcon(text = "↓", colors = colors, accent = colors.neonGreen) {
-                viewModel.downloadCurrentOrTrack()
+
+            // Download circle with live progress ring or ✓ indicator
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .border(
+                        1.dp,
+                        if (isCurrentDownloaded || currentDownloadProgress != null) colors.neonGreen else colors.border,
+                        CircleShape
+                    )
+                    .clickable { viewModel.downloadCurrentOrTrack() },
+                contentAlignment = Alignment.Center
+            ) {
+                if (currentDownloadProgress != null) {
+                    CircularProgressIndicator(
+                        progress = { currentDownloadProgress },
+                        color = colors.neonGreen,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                } else {
+                    Text(
+                        text = if (isCurrentDownloaded) "✓" else "↓",
+                        color = colors.neonGreen,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 3. Seek Bar + Timestamps
+        // 3. Smooth Seek Bar (commits seekTo cleanly on release without audio stutter)
         val duration = state.durationMs.coerceAtLeast(track?.durationSec?.times(1000L) ?: 1L)
+        var isScrubbing by remember(track?.id) { mutableStateOf(false) }
+        var scrubPosition by remember(track?.id) { mutableFloatStateOf(0f) }
+        val displayedPos = if (isScrubbing) scrubPosition else state.positionMs.coerceIn(0L, duration).toFloat()
+
         Slider(
-            value = state.positionMs.coerceIn(0L, duration).toFloat(),
-            onValueChange = { viewModel.seekTo(it.toLong()) },
+            value = displayedPos,
+            onValueChange = {
+                isScrubbing = true
+                scrubPosition = it
+            },
+            onValueChangeFinished = {
+                viewModel.seekTo(scrubPosition.toLong())
+                isScrubbing = false
+            },
             valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
             colors = SliderDefaults.colors(
                 thumbColor = if (colors.isCyber) colors.neonBlue else Color.White,
@@ -485,7 +710,7 @@ private fun PlayerDeckSection(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = formatTime(state.positionMs),
+                text = formatTime(displayedPos.toLong()),
                 color = colors.textMuted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace
@@ -631,7 +856,7 @@ private fun FeedTabHeader(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.bgBase.copy(alpha = 0.96f))
-            .padding(horizontal = 18.dp, vertical = 10.dp)
+            .padding(vertical = 10.dp)
     ) {
         Box(
             modifier = Modifier
@@ -642,24 +867,57 @@ private fun FeedTabHeader(
                 .background(colors.border)
         )
         Spacer(modifier = Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TabChip("Similar", state.activeFeedTab == FeedTab.SIMILAR, colors.neonPink, colors) {
-                onSelectTab(FeedTab.SIMILAR)
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item {
+                TabChip("Similar", state.activeFeedTab == FeedTab.SIMILAR, colors.neonPink, colors) {
+                    onSelectTab(FeedTab.SIMILAR)
+                }
             }
-            TabChip("Queue (${state.queue.size})", state.activeFeedTab == FeedTab.QUEUE, colors.neonBlue, colors) {
-                onSelectTab(FeedTab.QUEUE)
+            item {
+                TabChip("Queue (${state.queue.size})", state.activeFeedTab == FeedTab.QUEUE, colors.neonBlue, colors) {
+                    onSelectTab(FeedTab.QUEUE)
+                }
             }
-            TabChip("Playlists", state.activeFeedTab == FeedTab.PLAYLISTS, colors.neonYellow, colors) {
-                onSelectTab(FeedTab.PLAYLISTS)
+            item {
+                TabChip("Downloads (${state.downloadedTracks.size})", state.activeFeedTab == FeedTab.DOWNLOADS, colors.neonGreen, colors) {
+                    onSelectTab(FeedTab.DOWNLOADS)
+                }
+            }
+            item {
+                TabChip("Playlists", state.activeFeedTab == FeedTab.PLAYLISTS, colors.neonYellow, colors) {
+                    onSelectTab(FeedTab.PLAYLISTS)
+                }
             }
         }
     }
 }
 
 @Composable
+private fun TrackThumbnail(
+    url: String?,
+    size: androidx.compose.ui.unit.Dp,
+    colors: AudioooColors
+) {
+    AsyncImage(
+        model = url,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.surfaceElevated)
+    )
+}
+
+@Composable
 private fun MinimalSongRow(
     track: Track,
     isCurrent: Boolean,
+    isDownloaded: Boolean,
+    downloadProgress: Float?,
     colors: AudioooColors,
     onClick: () -> Unit
 ) {
@@ -675,9 +933,12 @@ private fun MinimalSongRow(
                 shape = RoundedCornerShape(12.dp)
             )
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        TrackThumbnail(url = track.thumbnailUrl, size = 46.dp, colors = colors)
+
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = track.title,
@@ -688,11 +949,20 @@ private fun MinimalSongRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = track.artist,
-                color = colors.textMuted,
+                text = if (isDownloaded) "${track.artist} • Offline ✓" else track.artist,
+                color = if (isDownloaded) colors.neonGreen else colors.textMuted,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (downloadProgress != null) {
+            CircularProgressIndicator(
+                progress = { downloadProgress },
+                color = colors.neonGreen,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp)
             )
         }
     }
@@ -703,6 +973,7 @@ private fun QueueSongRow(
     index: Int,
     track: Track,
     isCurrent: Boolean,
+    isDownloaded: Boolean,
     colors: AudioooColors,
     onClick: () -> Unit,
     onMoveUp: () -> Unit,
@@ -721,10 +992,12 @@ private fun QueueSongRow(
                 RoundedCornerShape(12.dp)
             )
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        TrackThumbnail(url = track.thumbnailUrl, size = 42.dp, colors = colors)
+
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "${index + 1}. ${track.title}",
@@ -734,9 +1007,14 @@ private fun QueueSongRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val tag = when {
+                isDownloaded -> " • Offline ✓"
+                track.isCached -> " • Cached"
+                else -> ""
+            }
             Text(
-                text = if (track.isCached) "${track.artist} • Cached" else track.artist,
-                color = colors.textMuted,
+                text = "${track.artist}$tag",
+                color = if (isDownloaded) colors.neonGreen else colors.textMuted,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -745,6 +1023,65 @@ private fun QueueSongRow(
         Text("▲", color = colors.textMuted, fontSize = 14.sp, modifier = Modifier.clickable { onMoveUp() }.padding(6.dp))
         Text("▼", color = colors.textMuted, fontSize = 14.sp, modifier = Modifier.clickable { onMoveDown() }.padding(6.dp))
         Text("✕", color = colors.textMuted, fontSize = 13.sp, modifier = Modifier.clickable { onRemove() }.padding(6.dp))
+    }
+}
+
+@Composable
+private fun DownloadedSongRow(
+    track: Track,
+    isCurrent: Boolean,
+    colors: AudioooColors,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val sizeMb = if (track.fileSizeBytes > 0L) {
+        " • %.1f MB".format(track.fileSizeBytes / (1024.0 * 1024.0))
+    } else ""
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(
+                1.dp,
+                if (isCurrent) colors.neonGreen.copy(alpha = 0.75f) else Color.Transparent,
+                RoundedCornerShape(12.dp)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        TrackThumbnail(url = track.thumbnailUrl, size = 46.dp, colors = colors)
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                color = if (isCurrent) colors.neonGreen else colors.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${track.artist}$sizeMb • Offline ✓",
+                color = colors.neonGreen,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Text(
+            text = "✕",
+            color = colors.textMuted,
+            fontSize = 14.sp,
+            modifier = Modifier
+                .clickable { onDelete() }
+                .padding(8.dp)
+        )
     }
 }
 
@@ -787,29 +1124,83 @@ private fun CreatePlaylistRow(colors: AudioooColors, onCreate: (String) -> Unit)
 }
 
 @Composable
-private fun PlaylistRow(
+private fun PlaylistCard(
     playlist: Playlist,
     isActive: Boolean,
+    isExpanded: Boolean,
     colors: AudioooColors,
-    onPlay: () -> Unit
+    onToggleExpand: () -> Unit,
+    onPlayAll: () -> Unit,
+    onTrackClick: (Int) -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
             .border(1.dp, if (isActive) colors.neonYellow else Color.Transparent, RoundedCornerShape(12.dp))
-            .clickable { onPlay() }
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(playlist.name, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Text("${playlist.tracks.size} tracks", color = colors.textMuted, fontSize = 12.sp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onToggleExpand() }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TrackThumbnail(
+                url = playlist.tracks.firstOrNull()?.thumbnailUrl,
+                size = 44.dp,
+                colors = colors
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(playlist.name, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("${playlist.tracks.size} tracks", color = colors.textMuted, fontSize = 12.sp)
+            }
+            Text(
+                text = "▶",
+                color = colors.neonGreen,
+                fontSize = 16.sp,
+                modifier = Modifier
+                    .clickable { onPlayAll() }
+                    .padding(8.dp)
+            )
         }
-        Text("▶", color = colors.neonGreen, fontSize = 16.sp)
+
+        if (isExpanded && playlist.tracks.isNotEmpty()) {
+            Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
+                playlist.tracks.forEachIndexed { idx, track ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onTrackClick(idx) }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TrackThumbnail(url = track.thumbnailUrl, size = 34.dp, colors = colors)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.title,
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = track.artist,
+                                color = colors.textMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -880,6 +1271,8 @@ private fun SearchOverlayScreen(
                 MinimalSongRow(
                     track = track,
                     isCurrent = track.id == state.currentTrack?.id,
+                    isDownloaded = state.downloadedTracks.any { it.id == track.id },
+                    downloadProgress = state.downloadingIds[track.id],
                     colors = colors,
                     onClick = { onTrackTap(track) }
                 )

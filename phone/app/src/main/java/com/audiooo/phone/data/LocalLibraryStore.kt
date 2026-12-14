@@ -2,10 +2,17 @@ package com.audiooo.phone.data
 
 import android.content.Context
 import com.audiooo.phone.model.AppThemeMode
+import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import org.json.JSONArray
 import org.json.JSONObject
+
+data class SavedQueueState(
+    val queue: List<Track>,
+    val queueIndex: Int,
+    val activePlaylistId: String?
+)
 
 class LocalLibraryStore(context: Context) {
 
@@ -26,6 +33,56 @@ class LocalLibraryStore(context: Context) {
     }
 
     fun loadAutoSimilar(): Boolean = prefs.getBoolean(KEY_AUTO_SIMILAR, true)
+
+    fun saveOrderMode(mode: OrderMode) {
+        prefs.edit().putString(KEY_ORDER_MODE, mode.name).apply()
+    }
+
+    fun loadOrderMode(): OrderMode {
+        val raw = prefs.getString(KEY_ORDER_MODE, OrderMode.IN_ORDER.name)
+        return runCatching { OrderMode.valueOf(raw ?: OrderMode.IN_ORDER.name) }
+            .getOrDefault(OrderMode.IN_ORDER)
+    }
+
+    fun saveQueueState(queue: List<Track>, queueIndex: Int, activePlaylistId: String?) {
+        val obj = JSONObject().apply {
+            put("queueIndex", queueIndex)
+            put("activePlaylistId", activePlaylistId ?: "")
+            val arr = JSONArray()
+            queue.forEach { arr.put(it.toJson()) }
+            put("queue", arr)
+        }
+        prefs.edit().putString(KEY_QUEUE_STATE, obj.toString()).apply()
+    }
+
+    fun loadQueueState(): SavedQueueState {
+        val raw = prefs.getString(KEY_QUEUE_STATE, null)
+            ?: return SavedQueueState(emptyList(), -1, null)
+        return runCatching {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("queue") ?: JSONArray()
+            val list = (0 until arr.length()).map { arr.getJSONObject(it).toTrack() }
+            val idx = obj.optInt("queueIndex", -1).let {
+                if (it in list.indices) it else if (list.isNotEmpty()) 0 else -1
+            }
+            val plId = obj.optString("activePlaylistId", "").ifBlank { null }
+            SavedQueueState(list, idx, plId)
+        }.getOrElse { SavedQueueState(emptyList(), -1, null) }
+    }
+
+    fun saveDownloadedTracks(tracks: List<Track>) {
+        val arr = JSONArray()
+        tracks.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_DOWNLOADED_TRACKS, arr.toString()).apply()
+    }
+
+    fun loadDownloadedTracks(): List<Track> {
+        val raw = prefs.getString(KEY_DOWNLOADED_TRACKS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.getJSONObject(it).toTrack() }
+        }.getOrElse { emptyList() }
+    }
 
     fun savePlaylists(playlists: List<Playlist>) {
         val arr = JSONArray()
@@ -93,6 +150,8 @@ class LocalLibraryStore(context: Context) {
         put("durationSec", durationSec)
         put("thumbnailUrl", thumbnailUrl)
         put("youtubeUrl", youtubeUrl)
+        if (!localUri.isNullOrBlank()) put("localUri", localUri)
+        if (fileSizeBytes > 0L) put("fileSizeBytes", fileSizeBytes)
     }
 
     private fun JSONObject.toTrack(): Track = Track(
@@ -101,12 +160,17 @@ class LocalLibraryStore(context: Context) {
         artist = optString("artist"),
         durationSec = optLong("durationSec", 0L),
         thumbnailUrl = optString("thumbnailUrl"),
-        youtubeUrl = optString("youtubeUrl")
+        youtubeUrl = optString("youtubeUrl"),
+        localUri = optString("localUri", "").ifBlank { null },
+        fileSizeBytes = optLong("fileSizeBytes", 0L)
     )
 
     companion object {
         private const val KEY_THEME = "theme_mode"
         private const val KEY_AUTO_SIMILAR = "auto_similar"
+        private const val KEY_ORDER_MODE = "order_mode"
+        private const val KEY_QUEUE_STATE = "queue_state_v1"
+        private const val KEY_DOWNLOADED_TRACKS = "downloaded_tracks_v1"
         private const val KEY_PLAYLISTS = "playlists_json"
         private const val KEY_SEARCH_SESSION = "search_session"
     }

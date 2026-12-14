@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -24,11 +25,19 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 
+data class DownloadedFileResult(
+    val displayPath: String,
+    val localUri: String,
+    val sizeBytes: Long
+)
+
 @OptIn(UnstableApi::class)
 object AudioCacheManager {
 
     private const val MAX_CACHE_BYTES = 512L * 1024L * 1024L // 512 MB LRU disk cache
     private const val MAX_PREFETCH_SECONDS = 1500L // 25-minute cap for long tracks
+    private const val BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
     @Volatile
     private var simpleCache: SimpleCache? = null
@@ -48,10 +57,11 @@ object AudioCacheManager {
     }
 
     fun provideCacheDataSourceFactory(context: Context): CacheDataSource.Factory {
-        val upstreamFactory = OkHttpDataSource.Factory(OkHttpDownloader.getInstance().client)
-            .setUserAgent(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            )
+        val httpFactory = OkHttpDataSource.Factory(OkHttpDownloader.getInstance().client)
+            .setUserAgent(BROWSER_USER_AGENT)
+
+        // Wrap in DefaultDataSource.Factory so Media3 plays BOTH remote https:// and local content:// / file:// offline files
+        val upstreamFactory = DefaultDataSource.Factory(context.applicationContext, httpFactory)
 
         return CacheDataSource.Factory()
             .setCache(getCache(context))
@@ -64,6 +74,30 @@ object AudioCacheManager {
         val cachedBytes = runCatching { getCache(context).getCachedBytes(key, 0L, 64L * 1024L) }
             .getOrDefault(0L)
         return cachedBytes > 0L
+    }
+
+    fun isLocalUriPlayable(context: Context, localUri: String?): Boolean {
+        if (localUri.isNullOrBlank()) return false
+        return runCatching {
+            val uri = Uri.parse(localUri)
+            if (uri.scheme == "file") {
+                uri.path?.let { File(it).exists() } ?: false
+            } else {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }
+        }.getOrDefault(false)
+    }
+
+    fun deleteLocalFile(context: Context, localUri: String?): Boolean {
+        if (localUri.isNullOrBlank()) return false
+        return runCatching {
+            val uri = Uri.parse(localUri)
+            if (uri.scheme == "file") {
+                uri.path?.let { File(it).delete() } ?: false
+            } else {
+                context.contentResolver.delete(uri, null, null) > 0
+            }
+        }.getOrDefault(false)
     }
 
     /**
@@ -83,7 +117,6 @@ object AudioCacheManager {
         val lengthBytes = if (track.durationSec in 1..MAX_PREFETCH_SECONDS) {
             C.LENGTH_UNSET.toLong()
         } else {
-            // Bytes per second = bitrateKbps * 1000 / 8; 25 minutes = 1500 seconds
             val bps = (track.streamBitrateKbps.coerceIn(64, 320) * 1000L) / 8L
             bps * MAX_PREFETCH_SECONDS
         }
@@ -105,27 +138,38 @@ object AudioCacheManager {
         context: Context,
         track: Track,
         streamUrl: String,
-        extension: String
-    ): Result<String> = withContext(Dispatchers.IO) {
+        extension: String,
+        onProgress: (Float) -> Unit = {}
+    ): Result<DownloadedFileResult> = withContext(Dispatchers.IO) {
         runCatching {
             val safeName = track.title
                 .replace(Regex("[^a-zA-Z0-9._ -]"), "")
                 .trim()
                 .ifBlank { "audiooo_${track.id}" }
                 .take(64)
-            val fileName = "$safeName.$extension"
+            val uniqueName = "${safeName}_${track.id.take(6)}.$extension"
             val mimeType = if (extension == "m4a") "audio/mp4" else "audio/webm"
 
-            val req = Request.Builder().url(streamUrl).get().build()
+            val req = Request.Builder()
+                .url(streamUrl)
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header("Accept", "*/*")
+                .header("Referer", "https://www.youtube.com/")
+                .get()
+                .build()
+
             OkHttpDownloader.getInstance().client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) {
                     throw IllegalStateException("Download failed HTTP ${res.code}")
                 }
                 val body = res.body ?: throw IllegalStateException("Empty audio body")
+                val totalBytes = body.contentLength()
+                var written = 0L
+                val buffer = ByteArray(16 * 1024)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
-                        put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, uniqueName)
                         put(MediaStore.Audio.Media.TITLE, track.title)
                         put(MediaStore.Audio.Media.ARTIST, track.artist)
                         put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
@@ -136,25 +180,60 @@ object AudioCacheManager {
                     val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
                         ?: throw IllegalStateException("Could not create MediaStore audio entry")
 
-                    resolver.openOutputStream(uri)?.use { out ->
-                        body.byteStream().use { input -> input.copyTo(out) }
-                    } ?: throw IllegalStateException("Could not open output stream")
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    out.write(buffer, 0, read)
+                                    written += read
+                                    if (totalBytes > 0) {
+                                        onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                    }
+                                }
+                            }
+                        } ?: throw IllegalStateException("Could not open output stream")
 
-                    values.clear()
-                    values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                    "Music/Audiooo/$fileName"
+                        values.clear()
+                        values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        onProgress(1f)
+                        DownloadedFileResult(
+                            displayPath = "Music/Audiooo/$uniqueName",
+                            localUri = uri.toString(),
+                            sizeBytes = written
+                        )
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw e
+                    }
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = File(
                         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
                         "Audiooo"
                     ).apply { mkdirs() }
-                    val outFile = File(dir, fileName)
+                    val outFile = File(dir, uniqueName)
                     FileOutputStream(outFile).use { out ->
-                        body.byteStream().use { input -> input.copyTo(out) }
+                        body.byteStream().use { input ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                out.write(buffer, 0, read)
+                                written += read
+                                if (totalBytes > 0) {
+                                    onProgress((written.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                }
+                            }
+                        }
                     }
-                    outFile.absolutePath
+                    onProgress(1f)
+                    DownloadedFileResult(
+                        displayPath = outFile.absolutePath,
+                        localUri = Uri.fromFile(outFile).toString(),
+                        sizeBytes = written
+                    )
                 }
             }
         }

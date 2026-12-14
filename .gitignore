@@ -19,6 +19,8 @@
 
 # production
 /build
+/phone/**/build
+/phone/.gradle
 
 # misc
 .DS_Store

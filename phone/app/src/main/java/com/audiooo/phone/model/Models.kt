@@ -9,7 +9,9 @@ data class Track(
     val youtubeUrl: String,
     val streamUrl: String? = null,
     val streamBitrateKbps: Int = 128,
-    val isCached: Boolean = false
+    val isCached: Boolean = false,
+    val localUri: String? = null,
+    val fileSizeBytes: Long = 0L
 )
 
 data class Playlist(
@@ -20,7 +22,7 @@ data class Playlist(
 
 enum class AppThemeMode { CYBER, SPOTIFY }
 enum class OrderMode { IN_ORDER, RANDOM }
-enum class FeedTab { SIMILAR, QUEUE, PLAYLISTS }
+enum class FeedTab { SIMILAR, QUEUE, DOWNLOADS, PLAYLISTS }
 
 data class ChatMessage(
     val id: String,

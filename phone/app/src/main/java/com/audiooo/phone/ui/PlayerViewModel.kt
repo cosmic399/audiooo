@@ -52,7 +52,10 @@ data class PlayerUiState(
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
     val similarTracks: List<Track> = emptyList(),
+    val downloadedTracks: List<Track> = emptyList(),
+    val downloadingIds: Map<String, Float> = emptyMap(),
     val playlists: List<Playlist> = emptyList(),
+    val expandedPlaylistId: String? = null,
     val searchQuery: String = "",
     val searchResults: List<Track> = emptyList(),
     val isSearching: Boolean = false,
@@ -81,6 +84,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         PlayerUiState(
             themeMode = store.loadTheme(),
             autoNextSimilar = store.loadAutoSimilar(),
+            orderMode = store.loadOrderMode(),
             playlists = store.loadPlaylists(),
             volumePercent = readSystemVolumeFraction()
         )
@@ -91,21 +95,45 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val speeds = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f)
 
     init {
+        val savedQueue = store.loadQueueState()
+        val verifiedDownloads = store.loadDownloadedTracks().filter {
+            AudioCacheManager.isLocalUriPlayable(appContext, it.localUri)
+        }
+        if (verifiedDownloads.size != store.loadDownloadedTracks().size) {
+            store.saveDownloadedTracks(verifiedDownloads)
+        }
+
         val (savedQuery, savedResults) = store.loadLastSearch()
-        if (savedResults.isNotEmpty()) {
-            _ui.update {
-                it.copy(
-                    searchQuery = savedQuery,
-                    searchResults = savedResults,
-                    similarTracks = savedResults,
-                    currentTrack = savedResults.firstOrNull()
-                )
-            }
-        } else {
+        val restoredQueue = savedQueue.queue.map { t ->
+            val dl = verifiedDownloads.firstOrNull { it.id == t.id }
+            if (dl != null) t.copy(localUri = dl.localUri, fileSizeBytes = dl.fileSizeBytes, isCached = true)
+            else t.copy(isCached = AudioCacheManager.isTrackCached(appContext, t.id))
+        }
+        val restoredIdx = savedQueue.queueIndex.takeIf { it in restoredQueue.indices } ?: -1
+        val restoredCurrent = restoredQueue.getOrNull(restoredIdx) ?: savedResults.firstOrNull()
+
+        _ui.update {
+            it.copy(
+                queue = restoredQueue,
+                queueIndex = restoredIdx,
+                activePlaylistId = savedQueue.activePlaylistId,
+                downloadedTracks = verifiedDownloads,
+                searchQuery = savedQuery,
+                searchResults = savedResults,
+                similarTracks = savedResults,
+                currentTrack = restoredCurrent
+            )
+        }
+
+        if (savedResults.isEmpty()) {
             loadInitialFeed()
         }
         connectMediaService()
         startProgressTicker()
+    }
+
+    private fun persistQueueSnapshot(state: PlayerUiState = _ui.value) {
+        store.saveQueueState(state.queue, state.queueIndex, state.activePlaylistId)
     }
 
     private fun readSystemVolumeFraction(): Float {
@@ -120,6 +148,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         future.addListener({
             val mc = runCatching { future.get() }.getOrNull() ?: return@addListener
             controller = mc
+
+            // Sync UI back with an already-running MediaSessionService without resetting queue
+            val runningMediaId = mc.currentMediaItem?.mediaId
+            if (!runningMediaId.isNullOrBlank()) {
+                _ui.update { state ->
+                    val qIdx = state.queue.indexOfFirst { it.id == runningMediaId }
+                    val matchedTrack = if (qIdx >= 0) state.queue[qIdx]
+                    else state.similarTracks.firstOrNull { it.id == runningMediaId }
+                        ?: state.downloadedTracks.firstOrNull { it.id == runningMediaId }
+                        ?: state.currentTrack
+                    state.copy(
+                        currentTrack = matchedTrack,
+                        queueIndex = if (qIdx >= 0) qIdx else state.queueIndex,
+                        isPlaying = mc.isPlaying,
+                        positionMs = mc.currentPosition.coerceAtLeast(0L),
+                        durationMs = mc.duration.coerceAtLeast(0L)
+                    )
+                }
+            }
+
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _ui.update { it.copy(isPlaying = isPlaying) }
@@ -140,7 +188,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 override fun onPlayerError(error: PlaybackException) {
                     showToast("Stream expired — refreshing audio...")
                     val track = _ui.value.currentTrack ?: return
-                    playTrack(track, addToQueueIfMissing = false)
+                    playTrack(track, addToQueueIfMissing = false, forceOnlineRefresh = true)
                 }
             })
         }, ContextCompat.getMainExecutor(appContext))
@@ -179,21 +227,54 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun playTrack(track: Track, addToQueueIfMissing: Boolean = true) {
+    fun playTrack(
+        track: Track,
+        addToQueueIfMissing: Boolean = true,
+        clearPlaylistIfOutside: Boolean = true,
+        forceOnlineRefresh: Boolean = false
+    ) {
         viewModelScope.launch {
+            // Check if we already have an offline downloaded file for instant zero-network playback
+            val offlineEntry = _ui.value.downloadedTracks.firstOrNull { it.id == track.id }
+            val resolvedLocalUri = (track.localUri ?: offlineEntry?.localUri)
+                ?.takeIf { !forceOnlineRefresh && AudioCacheManager.isLocalUriPlayable(appContext, it) }
+
             _ui.update { state ->
-                val newQueue = if (addToQueueIfMissing && state.queue.none { it.id == track.id }) {
-                    state.queue + track
-                } else state.queue
+                val activePl = state.activePlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+                val keepPlaylist = !(clearPlaylistIfOutside && activePl != null && activePl.tracks.none { it.id == track.id })
+                val nextPlId = if (keepPlaylist) state.activePlaylistId else null
+
+                val existingIdx = state.queue.indexOfFirst { it.id == track.id }
+                val newQueue = when {
+                    existingIdx >= 0 -> state.queue
+                    addToQueueIfMissing -> {
+                        val insertPos = (state.queueIndex + 1).coerceIn(0, state.queue.size)
+                        state.queue.toMutableList().apply { add(insertPos, track) }
+                    }
+                    else -> state.queue
+                }
                 val idx = newQueue.indexOfFirst { it.id == track.id }
+
                 state.copy(
-                    currentTrack = track,
-                    isBuffering = true,
+                    currentTrack = track.copy(localUri = resolvedLocalUri ?: track.localUri),
+                    isBuffering = resolvedLocalUri == null,
+                    activePlaylistId = nextPlId,
                     queue = newQueue,
                     queueIndex = idx
-                )
+                ).also { persistQueueSnapshot(it) }
             }
 
+            // 1. Offline local file playback path
+            if (resolvedLocalUri != null) {
+                startPlaybackUri(
+                    track = track.copy(localUri = resolvedLocalUri, isCached = true),
+                    playUri = Uri.parse(resolvedLocalUri),
+                    useCustomCacheKey = false
+                )
+                return@launch
+            }
+
+            // 2. Online YouTube extraction path via NewPipeExtractor
             runCatching { YouTubeRepository.resolveAudioStream(track) }
                 .onSuccess { resolved ->
                     val updatedTrack = track.copy(
@@ -210,7 +291,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         val refreshedSimilar = if (resolved.relatedTracks.isNotEmpty()) {
                             resolved.relatedTracks.map { r ->
-                                r.copy(isCached = AudioCacheManager.isTrackCached(appContext, r.id))
+                                val dl = state.downloadedTracks.firstOrNull { it.id == r.id }
+                                r.copy(
+                                    isCached = dl != null || AudioCacheManager.isTrackCached(appContext, r.id),
+                                    localUri = dl?.localUri,
+                                    fileSizeBytes = dl?.fileSizeBytes ?: 0L
+                                )
                             }
                         } else state.similarTracks
 
@@ -218,30 +304,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             currentTrack = updatedTrack,
                             queue = refreshedQueue,
                             similarTracks = refreshedSimilar
-                        )
+                        ).also { persistQueueSnapshot(it) }
                     }
 
-                    val mc = controller
-                    if (mc != null) {
-                        val mediaItem = MediaItem.Builder()
-                            .setMediaId(updatedTrack.id)
-                            .setUri(resolved.streamUrl)
-                            .setCustomCacheKey(AudioCacheManager.cacheKeyFor(updatedTrack.id))
-                            .setMediaMetadata(
-                                MediaMetadata.Builder()
-                                    .setTitle(updatedTrack.title)
-                                    .setArtist(updatedTrack.artist)
-                                    .setArtworkUri(Uri.parse(updatedTrack.thumbnailUrl))
-                                    .build()
-                            )
-                            .build()
-                        mc.setMediaItem(mediaItem)
-                        mc.setPlaybackSpeed(_ui.value.speed)
-                        mc.prepare()
-                        mc.play()
-                    }
+                    startPlaybackUri(
+                        track = updatedTrack,
+                        playUri = Uri.parse(resolved.streamUrl),
+                        useCustomCacheKey = true
+                    )
 
-                    // Background cache (full <= 25m, capped at 25m for longer) + prefetch next track
                     viewModelScope.launch {
                         AudioCacheManager.prefetchTrackWith25MinCap(appContext, updatedTrack, resolved.streamUrl)
                         prefetchNextCandidate()
@@ -254,8 +325,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun startPlaybackUri(track: Track, playUri: Uri, useCustomCacheKey: Boolean) {
+        val mc = controller ?: return
+        val builder = MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(playUri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setArtworkUri(Uri.parse(track.thumbnailUrl))
+                    .build()
+            )
+        if (useCustomCacheKey) {
+            builder.setCustomCacheKey(AudioCacheManager.cacheKeyFor(track.id))
+        }
+        mc.setMediaItem(builder.build())
+        mc.setPlaybackSpeed(_ui.value.speed)
+        mc.prepare()
+        mc.play()
+    }
+
     private suspend fun prefetchNextCandidate() {
         val next = pickNextTrackCandidate() ?: return
+        if (!next.localUri.isNullOrBlank()) return
         if (AudioCacheManager.isTrackCached(appContext, next.id)) return
         runCatching { YouTubeRepository.resolveAudioStream(next) }
             .onSuccess { res ->
@@ -308,7 +401,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         val next = pickNextTrackCandidate()
         if (next != null) {
-            playTrack(next, addToQueueIfMissing = true)
+            playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
         }
     }
 
@@ -324,7 +417,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun nextTrack() {
         val next = pickNextTrackCandidate()
         if (next != null) {
-            playTrack(next, addToQueueIfMissing = true)
+            playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
         } else {
             showToast("End of queue")
         }
@@ -339,7 +432,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val state = _ui.value
         val prevIdx = state.queueIndex - 1
         if (prevIdx in state.queue.indices) {
-            playTrack(state.queue[prevIdx], addToQueueIfMissing = false)
+            playTrack(state.queue[prevIdx], addToQueueIfMissing = false, clearPlaylistIfOutside = false)
         } else {
             mc?.seekTo(0L)
         }
@@ -382,6 +475,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleOrderMode() {
         val next = if (_ui.value.orderMode == OrderMode.IN_ORDER) OrderMode.RANDOM else OrderMode.IN_ORDER
+        store.saveOrderMode(next)
         _ui.update { it.copy(orderMode = next) }
         showToast(if (next == OrderMode.RANDOM) "Shuffle: ON" else "Order: Sequential")
     }
@@ -406,7 +500,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun addToQueue(track: Track) {
         _ui.update { state ->
             if (state.queue.any { it.id == track.id }) state
-            else state.copy(queue = state.queue + track)
+            else state.copy(queue = state.queue + track).also { persistQueueSnapshot(it) }
         }
         showToast("Added to Queue")
     }
@@ -419,7 +513,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val item = mutable.removeAt(index)
             mutable.add(target, item)
             val newIdx = mutable.indexOfFirst { it.id == state.currentTrack?.id }
-            state.copy(queue = mutable, queueIndex = newIdx)
+            state.copy(queue = mutable, queueIndex = newIdx).also { persistQueueSnapshot(it) }
         }
     }
 
@@ -428,8 +522,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (index !in state.queue.indices) return@update state
             val mutable = state.queue.toMutableList().apply { removeAt(index) }
             val newIdx = mutable.indexOfFirst { it.id == state.currentTrack?.id }
-            state.copy(queue = mutable, queueIndex = newIdx)
+            state.copy(queue = mutable, queueIndex = newIdx).also { persistQueueSnapshot(it) }
         }
+    }
+
+    fun clearQueueKeepingCurrent() {
+        _ui.update { state ->
+            val cur = state.currentTrack
+            val nextQueue = if (cur != null) listOf(cur) else emptyList()
+            val nextIdx = if (cur != null) 0 else -1
+            state.copy(queue = nextQueue, queueIndex = nextIdx, activePlaylistId = null)
+                .also { persistQueueSnapshot(it) }
+        }
+        showToast("Cleared up-next queue")
     }
 
     fun createPlaylist(name: String) {
@@ -441,6 +546,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(playlists = next)
         }
         showToast("Playlist \"$clean\" created")
+    }
+
+    fun togglePlaylistExpanded(playlistId: String) {
+        _ui.update { state ->
+            state.copy(expandedPlaylistId = if (state.expandedPlaylistId == playlistId) null else playlistId)
+        }
     }
 
     fun addTrackToPlaylist(track: Track, playlistId: String) {
@@ -456,8 +567,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         showToast("Added to playlist")
     }
 
-    fun startPlaylist(playlist: Playlist) {
-        val first = playlist.tracks.firstOrNull()
+    fun startPlaylist(playlist: Playlist, startIndex: Int = 0) {
+        val first = playlist.tracks.getOrNull(startIndex) ?: playlist.tracks.firstOrNull()
         if (first == null) {
             showToast("Playlist is empty")
             return
@@ -466,30 +577,88 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 activePlaylistId = playlist.id,
                 queue = playlist.tracks,
-                queueIndex = 0,
+                queueIndex = playlist.tracks.indexOfFirst { t -> t.id == first.id },
                 activeFeedTab = FeedTab.QUEUE
-            )
+            ).also { s -> persistQueueSnapshot(s) }
         }
-        playTrack(first, addToQueueIfMissing = false)
+        playTrack(first, addToQueueIfMissing = false, clearPlaylistIfOutside = false)
     }
 
     fun switchToRadioMode() {
-        _ui.update { it.copy(activePlaylistId = null) }
+        _ui.update { state ->
+            state.copy(activePlaylistId = null).also { persistQueueSnapshot(it) }
+        }
         showToast("Radio: Similar Auto-Next")
     }
 
     fun downloadCurrentOrTrack(track: Track? = _ui.value.currentTrack) {
         val target = track ?: return
+        if (_ui.value.downloadedTracks.any {
+                it.id == target.id && AudioCacheManager.isLocalUriPlayable(appContext, it.localUri)
+            }
+        ) {
+            showToast("Already in Downloads")
+            return
+        }
+        if (_ui.value.downloadingIds.containsKey(target.id)) {
+            showToast("Already downloading...")
+            return
+        }
+
         viewModelScope.launch {
-            showToast("Downloading audio...")
+            _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to 0f)) }
+            showToast("Downloading \"${target.title}\"...")
+
             val resolved = runCatching { YouTubeRepository.resolveAudioStream(target) }.getOrNull()
             if (resolved == null) {
-                showToast("Could not resolve audio URL")
+                _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
+                showToast("Could not resolve audio stream")
                 return@launch
             }
-            AudioCacheManager.downloadTrackToMusic(appContext, target, resolved.streamUrl, resolved.extension)
-                .onSuccess { path -> showToast("Saved: $path") }
-                .onFailure { showToast("Save failed: ${it.localizedMessage ?: "error"}") }
+
+            AudioCacheManager.downloadTrackToMusic(
+                context = appContext,
+                track = target,
+                streamUrl = resolved.streamUrl,
+                extension = resolved.extension,
+                onProgress = { pct ->
+                    _ui.update { it.copy(downloadingIds = it.downloadingIds + (target.id to pct)) }
+                }
+            ).onSuccess { result ->
+                val savedTrack = target.copy(
+                    thumbnailUrl = resolved.thumbnailUrl,
+                    durationSec = resolved.durationSec,
+                    localUri = result.localUri,
+                    fileSizeBytes = result.sizeBytes,
+                    isCached = true
+                )
+                _ui.update { state ->
+                    val nextDownloads = (listOf(savedTrack) + state.downloadedTracks.filter { it.id != savedTrack.id })
+                    store.saveDownloadedTracks(nextDownloads)
+                    state.copy(
+                        downloadedTracks = nextDownloads,
+                        downloadingIds = state.downloadingIds - target.id,
+                        currentTrack = if (state.currentTrack?.id == savedTrack.id) savedTrack else state.currentTrack,
+                        queue = state.queue.map { if (it.id == savedTrack.id) savedTrack else it }
+                    ).also { persistQueueSnapshot(it) }
+                }
+                showToast("Downloaded to ${result.displayPath}")
+            }.onFailure { err ->
+                _ui.update { it.copy(downloadingIds = it.downloadingIds - target.id) }
+                showToast("Save failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun deleteDownloadedTrack(track: Track) {
+        viewModelScope.launch {
+            AudioCacheManager.deleteLocalFile(appContext, track.localUri)
+            _ui.update { state ->
+                val next = state.downloadedTracks.filter { it.id != track.id }
+                store.saveDownloadedTracks(next)
+                state.copy(downloadedTracks = next)
+            }
+            showToast("Removed from Downloads")
         }
     }
 
@@ -613,7 +782,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun showToast(msg: String) {
         _ui.update { it.copy(toastMessage = msg) }
         viewModelScope.launch {
-            delay(2300L)
+            delay(2500L)
             _ui.update { if (it.toastMessage == msg) it.copy(toastMessage = null) else it }
         }
     }
