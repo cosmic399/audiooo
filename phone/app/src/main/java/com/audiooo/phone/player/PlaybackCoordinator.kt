@@ -48,11 +48,17 @@ import java.util.concurrent.ConcurrentHashMap
 @OptIn(UnstableApi::class)
 object PlaybackCoordinator {
 
+    private const val ANALYTICS_ENDPOINT_URL = "https://audioo-analytics.vercel.app"
+    private const val ANALYTICS_SYNC_KEY = "audiooo-sync-2026"
+    private const val PREFETCH_WINDOW_SEC = AudioCacheManager.DEFAULT_PREFETCH_WINDOW_SEC
+    private const val APP_VERSION = "1.6.2"
+
     private lateinit var appContext: Context
     private lateinit var store: LocalLibraryStore
     private lateinit var listeningDb: ListeningDatabase
     private lateinit var audioManager: AudioManager
     private lateinit var powerManager: PowerManager
+    private var deviceProfileId: String = ""
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val speeds = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f)
@@ -80,6 +86,7 @@ object PlaybackCoordinator {
             appContext = context.applicationContext
             store = LocalLibraryStore(appContext)
             listeningDb = ListeningDatabase(appContext)
+            deviceProfileId = store.loadProfileId()
             audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
 
@@ -107,7 +114,6 @@ object PlaybackCoordinator {
             val initialMetrics = runCatching { listeningDb.getSummary() }.getOrDefault(
                 com.audiooo.phone.model.MetricsSummary()
             )
-            val initialPending = runCatching { listeningDb.getPendingSyncCount() }.getOrDefault(0L)
             val initialMode = if (savedQueue.activePlaylistId != null) {
                 PlaybackSourceMode.PLAYLIST
             } else {
@@ -134,13 +140,6 @@ object PlaybackCoordinator {
                 searchResults = savedResults,
                 similarTracks = savedResults,
                 currentTrack = restoredCurrent,
-                analyticsEnabled = store.loadAnalyticsEnabled(),
-                prefetchMinutes = store.loadPrefetchMinutes(),
-                doubleTapSeekSec = store.loadDoubleTapSeekSec(),
-                profileId = store.loadProfileId(),
-                analyticsEndpointUrl = store.loadAnalyticsEndpoint(),
-                analyticsSyncKey = store.loadAnalyticsSyncKey(),
-                pendingSyncEvents = initialPending,
                 metricsSummary = initialMetrics,
                 ephemeralCacheBytes = AudioCacheManager.getEphemeralCacheBytes(appContext)
             )
@@ -295,19 +294,16 @@ object PlaybackCoordinator {
         store.savePlaylists(customOnly, synchronous = synchronous)
     }
 
-    private fun activeWindowSeconds(): Long {
-        val mins = _ui.value.prefetchMinutes
-        return if (mins <= 0) 0L else mins.toLong() * 60L
-    }
+    private fun activeWindowSeconds(): Long = PREFETCH_WINDOW_SEC
 
     private fun recordMetricEvent(track: Track, eventType: String, listenDeltaSec: Long = 0L) {
-        if (!initialized || !_ui.value.analyticsEnabled) return
+        if (!initialized) return
         val state = _ui.value
         val posSec = (state.positionMs / 1000L).coerceAtLeast(0L)
         engineScope.launch(Dispatchers.IO) {
             runCatching {
                 listeningDb.recordEvent(
-                    profileId = state.profileId,
+                    profileId = deviceProfileId,
                     track = track,
                     eventType = eventType,
                     positionSec = posSec,
@@ -315,8 +311,7 @@ object PlaybackCoordinator {
                     listenDeltaSec = listenDeltaSec
                 )
                 val summary = listeningDb.getSummary()
-                val pending = listeningDb.getPendingSyncCount()
-                _ui.update { it.copy(metricsSummary = summary, pendingSyncEvents = pending) }
+                _ui.update { it.copy(metricsSummary = summary) }
             }
         }
     }
@@ -324,63 +319,38 @@ object PlaybackCoordinator {
     fun onAppBackgroundOrExit() {
         if (!initialized) return
         flushStateSync(synchronous = false)
-        if (_ui.value.analyticsEnabled) {
-            syncAnalyticsNow(showFeedback = false)
-        }
+        syncAnalyticsInBackground()
     }
 
-    private suspend fun performSyncUpload(showFeedback: Boolean) {
+    private suspend fun performSyncUpload() {
         val state = _ui.value
-        val url = state.analyticsEndpointUrl.trim()
-        if (url.isBlank() || !YouTubeRepository.isOnline(appContext)) {
-            if (showFeedback) {
-                showToast(if (url.isBlank()) "Enter Vercel Analytics URL first" else "Offline — will sync when online")
-            }
-            return
-        }
+        if (!YouTubeRepository.isOnline(appContext)) return
 
         val unsynced = listeningDb.getUnsyncedEvents(limit = 200)
         val allMetrics = listeningDb.getAllSongMetrics()
-        if (unsynced.isEmpty() && allMetrics.isEmpty() && !showFeedback) return
+        if (unsynced.isEmpty() && allMetrics.isEmpty()) return
 
         CloudAnalyticsSync.pushBatch(
-            baseUrl = url,
-            syncKey = state.analyticsSyncKey,
-            profileId = state.profileId,
-            appVersion = "1.6.1",
+            baseUrl = ANALYTICS_ENDPOINT_URL,
+            syncKey = ANALYTICS_SYNC_KEY,
+            profileId = deviceProfileId,
+            appVersion = APP_VERSION,
             downloadsCount = state.downloadedTracks.size,
             playlists = state.playlists,
             events = unsynced,
             metrics = allMetrics
-        ).onSuccess { res ->
+        ).onSuccess {
             if (unsynced.isNotEmpty()) {
-                listeningDb.markEventsSynced(unsynced.map { it.rowId })
-            }
-            val pending = listeningDb.getPendingSyncCount()
-            _ui.update {
-                it.copy(
-                    pendingSyncEvents = pending,
-                    lastSyncedStatus = "Synced ${res.syncedEventCount} events (${res.syncedMetricCount} tracks)"
-                )
-            }
-            if (showFeedback) {
-                showToast("Synced ${res.syncedEventCount} events to Vercel")
-            }
-        }.onFailure { err ->
-            val msg = err.localizedMessage ?: "Sync failed"
-            _ui.update { it.copy(lastSyncedStatus = "Sync error: $msg") }
-            if (showFeedback) {
-                showToast("Sync error: $msg")
+                listeningDb.markEventsSynced(unsynced.map { ev -> ev.rowId })
             }
         }
     }
 
-    fun syncAnalyticsNow(showFeedback: Boolean = false) {
+    private fun syncAnalyticsInBackground() {
         if (!initialized) return
-        if (cloudSyncJob?.isActive == true && !showFeedback) return
-        cloudSyncJob?.cancel()
+        if (cloudSyncJob?.isActive == true) return
         cloudSyncJob = engineScope.launch(Dispatchers.IO) {
-            performSyncUpload(showFeedback)
+            performSyncUpload()
         }
     }
 
@@ -423,11 +393,11 @@ object PlaybackCoordinator {
      */
     fun onTaskRemovedOrStopped(clearAllEphemeral: Boolean) {
         flushStateSync(synchronous = true)
-        if (_ui.value.analyticsEnabled && YouTubeRepository.isOnline(appContext)) {
+        if (YouTubeRepository.isOnline(appContext)) {
             runCatching {
                 runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(1800L) {
-                        performSyncUpload(showFeedback = false)
+                        performSyncUpload()
                     }
                 }
             }
@@ -1389,59 +1359,6 @@ object PlaybackCoordinator {
                 val summary = runCatching { listeningDb.getSummary() }.getOrDefault(_ui.value.metricsSummary)
                 _ui.update { it.copy(metricsSummary = summary) }
             }
-        }
-    }
-
-    fun setAnalyticsEnabled(enabled: Boolean) {
-        store.saveAnalyticsEnabled(enabled)
-        _ui.update { it.copy(analyticsEnabled = enabled) }
-        showToast(if (enabled) "Metrics collection ON" else "Metrics collection OFF")
-    }
-
-    fun setPrefetchMinutes(minutes: Int) {
-        store.savePrefetchMinutes(minutes)
-        _ui.update { it.copy(prefetchMinutes = minutes) }
-        showToast(if (minutes <= 0) "Prefetch: Full track" else "Prefetch window: ${minutes}m")
-    }
-
-    fun setDoubleTapSeekSec(sec: Int) {
-        store.saveDoubleTapSeekSec(sec)
-        _ui.update { it.copy(doubleTapSeekSec = sec) }
-        showToast(if (sec <= 0) "Poster double-tap OFF" else "Double-tap skip: ±${sec}s")
-    }
-
-    fun setProfileId(profileId: String) {
-        val clean = profileId.trim().ifBlank { "local-user" }
-        store.saveProfileId(clean)
-        _ui.update { it.copy(profileId = clean) }
-        showToast("Profile updated: $clean")
-    }
-
-    fun setAnalyticsEndpoint(url: String) {
-        val clean = url.trim().trimEnd('/')
-        store.saveAnalyticsEndpoint(clean)
-        _ui.update { it.copy(analyticsEndpointUrl = clean) }
-        showToast("Analytics URL saved")
-    }
-
-    fun setAnalyticsSyncKey(key: String) {
-        val clean = key.trim()
-        store.saveAnalyticsSyncKey(clean)
-        _ui.update { it.copy(analyticsSyncKey = clean) }
-        showToast("Sync Key saved")
-    }
-
-    fun resetMetricsDb() {
-        engineScope.launch(Dispatchers.IO) {
-            runCatching { listeningDb.clearAll() }
-            _ui.update {
-                it.copy(
-                    metricsSummary = com.audiooo.phone.model.MetricsSummary(),
-                    pendingSyncEvents = 0L,
-                    lastSyncedStatus = null
-                )
-            }
-            showToast("Listening DB cleared")
         }
     }
     fun selectTrackForAction(track: Track?) { _ui.update { it.copy(selectedTrackForAction = track) } }

@@ -43,14 +43,7 @@ data class PlayerUiState(
     val isSearchOpen: Boolean = false,
     val isAiOpen: Boolean = false,
     val isSettingsOpen: Boolean = false,
-    val analyticsEnabled: Boolean = true,
-    val prefetchMinutes: Int = 25,
     val doubleTapSeekSec: Int = 10,
-    val profileId: String = "local-user",
-    val analyticsEndpointUrl: String = "https://audioo-analytics.vercel.app",
-    val analyticsSyncKey: String = "audiooo-sync-2026",
-    val pendingSyncEvents: Long = 0L,
-    val lastSyncedStatus: String? = null,
     val metricsSummary: MetricsSummary = MetricsSummary(),
     val selectedTrackForAction: Track? = null,
     val trackForPlaylistPicker: Track? = null,
@@ -116,14 +109,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun openSearch(open: Boolean) = PlaybackCoordinator.openSearch(open)
     fun openAi(open: Boolean) = PlaybackCoordinator.openAi(open)
     fun openSettings(open: Boolean) = PlaybackCoordinator.openSettings(open)
-    fun setAnalyticsEnabled(enabled: Boolean) = PlaybackCoordinator.setAnalyticsEnabled(enabled)
-    fun setPrefetchMinutes(minutes: Int) = PlaybackCoordinator.setPrefetchMinutes(minutes)
-    fun setDoubleTapSeekSec(sec: Int) = PlaybackCoordinator.setDoubleTapSeekSec(sec)
-    fun setProfileId(profileId: String) = PlaybackCoordinator.setProfileId(profileId)
-    fun setAnalyticsEndpoint(url: String) = PlaybackCoordinator.setAnalyticsEndpoint(url)
-    fun setAnalyticsSyncKey(key: String) = PlaybackCoordinator.setAnalyticsSyncKey(key)
-    fun syncAnalyticsNow() = PlaybackCoordinator.syncAnalyticsNow(showFeedback = true)
-    fun resetMetricsDb() = PlaybackCoordinator.resetMetricsDb()
     fun selectTrackForAction(track: Track?) = PlaybackCoordinator.selectTrackForAction(track)
     fun openPlaylistPickerFor(track: Track?) = PlaybackCoordinator.openPlaylistPickerFor(track)
     fun sendNekoPrompt(raw: String) = PlaybackCoordinator.sendNekoPrompt(raw)

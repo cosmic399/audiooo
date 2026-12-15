@@ -259,7 +259,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             }
         }
 
-        // Settings & Listening Stats Overlay
+        // Settings Overlay (Theme + Personal Listening Recap only)
         AnimatedVisibility(
             visible = state.isSettingsOpen,
             enter = slideInVertically { it } + fadeIn(),
@@ -268,20 +268,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             SettingsOverlayScreen(
                 state = state,
                 colors = colors,
-                onToggleAnalytics = { viewModel.setAnalyticsEnabled(it) },
-                onSelectPrefetch = { viewModel.setPrefetchMinutes(it) },
-                onSelectDoubleTap = { viewModel.setDoubleTapSeekSec(it) },
-                onToggleSpillover = { viewModel.setPlaylistSpillover(it) },
-                onToggleAutoSimilar = { viewModel.toggleAutoSimilar() },
                 onToggleTheme = { viewModel.toggleTheme() },
-                onSaveProfileId = { viewModel.setProfileId(it) },
-                onSaveSyncConfig = { url, key ->
-                    viewModel.setAnalyticsEndpoint(url)
-                    viewModel.setAnalyticsSyncKey(key)
-                    viewModel.syncAnalyticsNow()
-                },
-                onSyncNow = { viewModel.syncAnalyticsNow() },
-                onResetMetrics = { viewModel.resetMetricsDb() },
                 onClose = { viewModel.openSettings(false) }
             )
         }
@@ -1198,22 +1185,15 @@ private fun DownloadedSongRow(
 private fun SettingsOverlayScreen(
     state: PlayerUiState,
     colors: AudioooColors,
-    onToggleAnalytics: (Boolean) -> Unit,
-    onSelectPrefetch: (Int) -> Unit,
-    onSelectDoubleTap: (Int) -> Unit,
-    onToggleSpillover: (Boolean) -> Unit,
-    onToggleAutoSimilar: () -> Unit,
     onToggleTheme: () -> Unit,
-    onSaveProfileId: (String) -> Unit,
-    onSaveSyncConfig: (String, String) -> Unit,
-    onSyncNow: () -> Unit,
-    onResetMetrics: () -> Unit,
     onClose: () -> Unit
 ) {
-    var profileInput by remember(state.profileId) { mutableStateOf(state.profileId) }
-    var endpointInput by remember(state.analyticsEndpointUrl) { mutableStateOf(state.analyticsEndpointUrl) }
-    var syncKeyInput by remember(state.analyticsSyncKey) { mutableStateOf(state.analyticsSyncKey) }
-    var confirmReset by remember { mutableStateOf(false) }
+    var showUsageAnalytics by remember { mutableStateOf(false) }
+    val m = state.metricsSummary
+    val totalMins = m.totalListenSec / 60L
+    val hours = totalMins / 60L
+    val remMins = totalMins % 60L
+    val formattedListenTime = if (hours > 0L) "${hours}h ${remMins}m" else "${remMins}m"
 
     Column(
         modifier = Modifier
@@ -1230,7 +1210,7 @@ private fun SettingsOverlayScreen(
             MinimalPill("Done", colors.textPrimary, colors) { onClose() }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -1238,63 +1218,10 @@ private fun SettingsOverlayScreen(
             contentPadding = PaddingValues(bottom = 28.dp)
         ) {
             item {
-                SettingsSectionCard(title = "Cache & Playback", colors = colors) {
-                    Text(
-                        text = "Sliding Lookahead Window",
-                        color = colors.textMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(10 to "10m", 25 to "25m", 0 to "Full").forEach { (mins, label) ->
-                            val selected = state.prefetchMinutes == mins
-                            TabChip(
-                                label = label,
-                                selected = selected,
-                                activeColor = colors.neonBlue,
-                                colors = colors
-                            ) { onSelectPrefetch(mins) }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "Poster Double-Tap Skip",
-                        color = colors.textMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(0 to "Off", 10 to "10s", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
-                            TabChip(
-                                label = label,
-                                selected = state.doubleTapSeekSec == sec,
-                                activeColor = colors.neonYellow,
-                                colors = colors
-                            ) { onSelectDoubleTap(sec) }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    SettingsToggleRow(
-                        label = "Playlist End → Similar",
-                        valueText = if (state.playlistSpilloverToSimilar) "Spillover" else "Loop List",
-                        accent = colors.neonYellow,
-                        colors = colors
-                    ) { onToggleSpillover(!state.playlistSpilloverToSimilar) }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    SettingsToggleRow(
-                        label = "Auto-Next Similar Radio",
-                        valueText = if (state.autoNextSimilar) "ON" else "OFF",
-                        accent = colors.neonGreen,
-                        colors = colors
-                    ) { onToggleAutoSimilar() }
-
-                    Spacer(modifier = Modifier.height(8.dp))
+                SettingsSectionCard(title = "Appearance", colors = colors) {
                     SettingsToggleRow(
                         label = "Theme",
-                        valueText = state.themeMode.name,
+                        valueText = if (state.themeMode == AppThemeMode.CYBER) "CYBER" else "SPOTIFY",
                         accent = colors.neonPink,
                         colors = colors
                     ) { onToggleTheme() }
@@ -1302,174 +1229,91 @@ private fun SettingsOverlayScreen(
             }
 
             item {
-                SettingsSectionCard(title = "Listening Database", colors = colors) {
+                SettingsSectionCard(title = "Your Analytics", colors = colors) {
                     SettingsToggleRow(
-                        label = "Collect Listening Metrics",
-                        valueText = if (state.analyticsEnabled) "ON" else "OFF",
+                        label = "App Usage Stats",
+                        valueText = if (showUsageAnalytics) "Hide" else "View",
                         accent = colors.neonGreen,
                         colors = colors
-                    ) { onToggleAnalytics(!state.analyticsEnabled) }
+                    ) { showUsageAnalytics = !showUsageAnalytics }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = profileInput,
-                            onValueChange = { profileInput = it },
-                            label = { Text("Device ID", fontSize = 11.sp) },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = colors.textPrimary,
-                                unfocusedTextColor = colors.textPrimary,
-                                focusedBorderColor = colors.neonBlue,
-                                unfocusedBorderColor = colors.border
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                        MinimalPill("Save", colors.neonBlue, colors) {
-                            onSaveProfileId(profileInput)
+                    if (showUsageAnalytics) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            UsageStatTile("Listen Time", formattedListenTime, colors.neonGreen, colors, Modifier.weight(1f))
+                            UsageStatTile("Played", "${m.totalPlays}", colors.neonBlue, colors, Modifier.weight(1f))
+                            UsageStatTile("Finished", "${m.totalCompletes}", colors.neonYellow, colors, Modifier.weight(1f))
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-                    val m = state.metricsSummary
-                    val mins = m.totalListenSec / 60L
-                    Text(
-                        text = "${m.totalPlays} plays • ${m.totalCompletes} completes • ${m.totalSkips} skips • ${mins}m • ${m.totalEvents} events",
-                        color = colors.neonBlue,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-
-                    if (m.topTracks.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Top Ranked Tracks", color = colors.textMuted, fontSize = 11.sp)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        m.topTracks.forEach { tm ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 3.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = tm.title,
-                                    color = colors.textPrimary,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "%.1f pts".format(tm.affinityScore),
-                                    color = colors.neonGreen,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                        if (m.topTracks.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text("Your Top Tracks", color = colors.textMuted, fontSize = 12.sp)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            m.topTracks.forEachIndexed { idx, tm ->
+                                val trkMins = (tm.totalListenSec / 60L).coerceAtLeast(1L)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}. ${tm.title}",
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${tm.playCount} plays • ${trkMins}m",
+                                        color = colors.neonGreen,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
                             }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MinimalPill("Sync Now", colors.neonGreen, colors) { onSyncNow() }
-                        MinimalPill("Reset Metrics DB", colors.neonPink, colors) {
-                            confirmReset = true
-                        }
-                    }
-                }
-            }
-
-            item {
-                SettingsSectionCard(title = "Vercel Analytics Site Sync", colors = colors) {
-                    Text(
-                        text = "Uploads pending telemetry automatically when exiting the app (or tap Sync Now).",
-                        color = colors.textMuted,
-                        fontSize = 11.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = endpointInput,
-                        onValueChange = { endpointInput = it },
-                        label = { Text("Analytics URL (https://...vercel.app)", fontSize = 11.sp) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary,
-                            focusedBorderColor = colors.neonBlue,
-                            unfocusedBorderColor = colors.border
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = syncKeyInput,
-                        onValueChange = { syncKeyInput = it },
-                        label = { Text("Sync Key (Bearer Token)", fontSize = 11.sp) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary,
-                            focusedBorderColor = colors.neonBlue,
-                            unfocusedBorderColor = colors.border
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        } else {
+                            Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "Pending unsynced: ${state.pendingSyncEvents}",
-                                color = colors.neonYellow,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                text = "Start listening to see your personal stats here.",
+                                color = colors.textMuted,
+                                fontSize = 12.sp
                             )
-                            state.lastSyncedStatus?.let { st ->
-                                Text(
-                                    text = st,
-                                    color = colors.neonGreen,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        MinimalPill("Save & Sync", colors.neonBlue, colors) {
-                            onSaveSyncConfig(endpointInput, syncKeyInput)
                         }
                     }
                 }
             }
         }
     }
+}
 
-    if (confirmReset) {
-        AlertDialog(
-            onDismissRequest = { confirmReset = false },
-            containerColor = colors.surface,
-            titleContentColor = colors.textPrimary,
-            textContentColor = colors.textMuted,
-            title = { Text("Reset Listening DB?") },
-            text = { Text("Clears recorded events and song affinity scores on this phone.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onResetMetrics()
-                    confirmReset = false
-                }) {
-                    Text("Reset", color = colors.neonPink, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmReset = false }) {
-                    Text("Cancel", color = colors.textPrimary)
-                }
-            }
+@Composable
+private fun UsageStatTile(
+    label: String,
+    value: String,
+    accent: Color,
+    colors: AudioooColors,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surfaceElevated)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+    ) {
+        Text(label, color = colors.textMuted, fontSize = 10.sp)
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = value,
+            color = accent,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
         )
     }
 }
