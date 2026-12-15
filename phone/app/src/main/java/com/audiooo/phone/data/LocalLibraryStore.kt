@@ -7,6 +7,7 @@ import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class SavedQueueState(
     val queue: List<Track>,
@@ -66,12 +67,17 @@ class LocalLibraryStore(context: Context) {
     fun loadDoubleTapSeekSec(): Int = prefs.getInt(KEY_DOUBLE_TAP_SEEK_SEC, 10)
 
     fun saveProfileId(profileId: String) {
-        val clean = profileId.trim().ifBlank { "local-user" }
+        val clean = profileId.trim().ifBlank { loadProfileId() }
         prefs.edit().putString(KEY_PROFILE_ID, clean).apply()
     }
 
-    fun loadProfileId(): String =
-        prefs.getString(KEY_PROFILE_ID, "local-user")?.ifBlank { "local-user" } ?: "local-user"
+    fun loadProfileId(): String {
+        val existing = prefs.getString(KEY_PROFILE_ID, null)?.trim()
+        if (!existing.isNullOrBlank() && existing != "local-user") return existing
+        val generated = "dev_" + UUID.randomUUID().toString().replace("-", "").take(8)
+        prefs.edit().putString(KEY_PROFILE_ID, generated).apply()
+        return generated
+    }
 
     fun savePlaylistLoopSpillover(spillover: Boolean) {
         prefs.edit().putBoolean(KEY_PLAYLIST_SPILLOVER, spillover).apply()

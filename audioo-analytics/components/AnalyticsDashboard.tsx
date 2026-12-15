@@ -172,7 +172,7 @@ export function AnalyticsDashboard({
             <select
               id="profile-filter"
               name="profileFilter"
-              aria-label="Filter by profile"
+              aria-label="Filter by device"
               value={profileFilter}
               onChange={(e) => {
                 const next = e.target.value;
@@ -181,7 +181,7 @@ export function AnalyticsDashboard({
               }}
               className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 focus:border-emerald-500 focus:outline-none"
             >
-              <option value="ALL">All Profiles ({data.profiles.length})</option>
+              <option value="ALL">All Devices ({data.profiles.length})</option>
               {data.profiles.map((p) => (
                 <option key={p} value={p}>
                   {p}
@@ -589,7 +589,7 @@ export function AnalyticsDashboard({
                   <tr>
                     <th className="px-4 py-2.5">Signal</th>
                     <th className="px-3 py-2.5">Track</th>
-                    <th className="px-3 py-2.5">Profile</th>
+                    <th className="px-3 py-2.5">Device</th>
                     <th className="px-3 py-2.5 text-right">Speed</th>
                     <th className="px-3 py-2.5 text-right">Position</th>
                     <th className="px-4 py-2.5 text-right">Time</th>
@@ -655,7 +655,7 @@ export function AnalyticsDashboard({
                   </h2>
                 </div>
                 <p className="mb-4 text-pretty text-xs text-zinc-400">
-                  Open the Audiooo mobile app → tap <span className="font-mono text-zinc-200">⚙ Settings</span> → paste both values below so all plays, skips, completions, speeds, and downloads stream directly to this site.
+                  No account sign-up needed on phones — each device auto-generates a unique Device ID and uploads a batch when the user exits. Paste these defaults only if customizing a build.
                 </p>
 
                 <div className="space-y-3">

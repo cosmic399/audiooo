@@ -1318,7 +1318,7 @@ private fun SettingsOverlayScreen(
                         OutlinedTextField(
                             value = profileInput,
                             onValueChange = { profileInput = it },
-                            label = { Text("Profile ID", fontSize = 11.sp) },
+                            label = { Text("Device ID", fontSize = 11.sp) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = colors.textPrimary,
@@ -1385,7 +1385,7 @@ private fun SettingsOverlayScreen(
             item {
                 SettingsSectionCard(title = "Vercel Analytics Site Sync", colors = colors) {
                     Text(
-                        text = "Sends local listening events, track affinity & playlists to your private Vercel site.",
+                        text = "Uploads pending telemetry automatically when exiting the app (or tap Sync Now).",
                         color = colors.textMuted,
                         fontSize = 11.sp
                     )

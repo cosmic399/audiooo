@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.audiooo.phone.player.PlaybackCoordinator
 import com.audiooo.phone.ui.AudioooScreen
 import com.audiooo.phone.ui.PlayerViewModel
 
@@ -37,5 +38,10 @@ class MainActivity : ComponentActivity() {
             val vm: PlayerViewModel = viewModel()
             AudioooScreen(viewModel = vm)
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        PlaybackCoordinator.onAppBackgroundOrExit()
     }
 }

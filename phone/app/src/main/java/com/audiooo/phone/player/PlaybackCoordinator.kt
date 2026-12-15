@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -146,9 +147,6 @@ object PlaybackCoordinator {
 
             if (savedResults.isEmpty()) {
                 loadInitialFeed()
-            }
-            if (initialPending > 0L) {
-                syncAnalyticsNow(showFeedback = false)
             }
             startProgressTicker()
             initialized = true
@@ -320,14 +318,18 @@ object PlaybackCoordinator {
                 val pending = listeningDb.getPendingSyncCount()
                 _ui.update { it.copy(metricsSummary = summary, pendingSyncEvents = pending) }
             }
-            if (eventType != ListeningDatabase.EVENT_PLAY_START) {
-                syncAnalyticsNow(showFeedback = false)
-            }
         }
     }
 
-    fun syncAnalyticsNow(showFeedback: Boolean = false) {
+    fun onAppBackgroundOrExit() {
         if (!initialized) return
+        flushStateSync(synchronous = false)
+        if (_ui.value.analyticsEnabled) {
+            syncAnalyticsNow(showFeedback = false)
+        }
+    }
+
+    private suspend fun performSyncUpload(showFeedback: Boolean) {
         val state = _ui.value
         val url = state.analyticsEndpointUrl.trim()
         if (url.isBlank() || !YouTubeRepository.isOnline(appContext)) {
@@ -336,44 +338,49 @@ object PlaybackCoordinator {
             }
             return
         }
-        if (cloudSyncJob?.isActive == true && !showFeedback) return
 
+        val unsynced = listeningDb.getUnsyncedEvents(limit = 200)
+        val allMetrics = listeningDb.getAllSongMetrics()
+        if (unsynced.isEmpty() && allMetrics.isEmpty() && !showFeedback) return
+
+        CloudAnalyticsSync.pushBatch(
+            baseUrl = url,
+            syncKey = state.analyticsSyncKey,
+            profileId = state.profileId,
+            appVersion = "1.6.1",
+            downloadsCount = state.downloadedTracks.size,
+            playlists = state.playlists,
+            events = unsynced,
+            metrics = allMetrics
+        ).onSuccess { res ->
+            if (unsynced.isNotEmpty()) {
+                listeningDb.markEventsSynced(unsynced.map { it.rowId })
+            }
+            val pending = listeningDb.getPendingSyncCount()
+            _ui.update {
+                it.copy(
+                    pendingSyncEvents = pending,
+                    lastSyncedStatus = "Synced ${res.syncedEventCount} events (${res.syncedMetricCount} tracks)"
+                )
+            }
+            if (showFeedback) {
+                showToast("Synced ${res.syncedEventCount} events to Vercel")
+            }
+        }.onFailure { err ->
+            val msg = err.localizedMessage ?: "Sync failed"
+            _ui.update { it.copy(lastSyncedStatus = "Sync error: $msg") }
+            if (showFeedback) {
+                showToast("Sync error: $msg")
+            }
+        }
+    }
+
+    fun syncAnalyticsNow(showFeedback: Boolean = false) {
+        if (!initialized) return
+        if (cloudSyncJob?.isActive == true && !showFeedback) return
         cloudSyncJob?.cancel()
         cloudSyncJob = engineScope.launch(Dispatchers.IO) {
-            val unsynced = listeningDb.getUnsyncedEvents(limit = 150)
-            val allMetrics = listeningDb.getAllSongMetrics()
-            if (unsynced.isEmpty() && allMetrics.isEmpty() && !showFeedback) return@launch
-
-            CloudAnalyticsSync.pushBatch(
-                baseUrl = url,
-                syncKey = state.analyticsSyncKey,
-                profileId = state.profileId,
-                appVersion = "1.6.0",
-                downloadsCount = state.downloadedTracks.size,
-                playlists = state.playlists,
-                events = unsynced,
-                metrics = allMetrics
-            ).onSuccess { res ->
-                if (unsynced.isNotEmpty()) {
-                    listeningDb.markEventsSynced(unsynced.map { it.rowId })
-                }
-                val pending = listeningDb.getPendingSyncCount()
-                _ui.update {
-                    it.copy(
-                        pendingSyncEvents = pending,
-                        lastSyncedStatus = "Synced ${res.syncedEventCount} events (${res.syncedMetricCount} tracks)"
-                    )
-                }
-                if (showFeedback) {
-                    showToast("Synced ${res.syncedEventCount} events to Vercel")
-                }
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Sync failed"
-                _ui.update { it.copy(lastSyncedStatus = "Sync error: $msg") }
-                if (showFeedback) {
-                    showToast("Sync error: $msg")
-                }
-            }
+            performSyncUpload(showFeedback)
         }
     }
 
@@ -416,6 +423,15 @@ object PlaybackCoordinator {
      */
     fun onTaskRemovedOrStopped(clearAllEphemeral: Boolean) {
         flushStateSync(synchronous = true)
+        if (_ui.value.analyticsEnabled && YouTubeRepository.isOnline(appContext)) {
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(1800L) {
+                        performSyncUpload(showFeedback = false)
+                    }
+                }
+            }
+        }
         if (clearAllEphemeral) {
             YouTubeRepository.clearMemoryStreamCache()
             runBlocking(Dispatchers.IO) {

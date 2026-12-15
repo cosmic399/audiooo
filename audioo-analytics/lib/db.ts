@@ -164,38 +164,71 @@ export async function ingestPhoneBatch(payload: IngestPayload): Promise<{
     );
 
     let syncedEvents = 0;
-    for (const ev of events) {
-      const clientId = ev.clientEventId || `${ev.trackId}_${ev.eventType}_${ev.createdAtMs}`;
-      const res = await pool.query(
+    if (events.length > 0) {
+      // Single bulk UNNEST insert — 1 SQL round-trip for the entire batch
+      const clientIds: string[] = [];
+      const profileIds: string[] = [];
+      const trackIds: string[] = [];
+      const titles: string[] = [];
+      const artists: string[] = [];
+      const eventTypes: string[] = [];
+      const posSecs: number[] = [];
+      const durSecs: number[] = [];
+      const speeds: number[] = [];
+      const hours: number[] = [];
+      const createdMs: number[] = [];
+
+      const seen = new Set<string>();
+      for (const ev of events) {
+        const cid = ev.clientEventId || `${ev.trackId}_${ev.eventType}_${ev.createdAtMs}`;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        clientIds.push(cid);
+        profileIds.push(profileId);
+        trackIds.push(ev.trackId);
+        titles.push(ev.title);
+        artists.push(ev.artist);
+        eventTypes.push(ev.eventType);
+        posSecs.push(Math.max(0, Math.round(ev.positionSec)));
+        durSecs.push(Math.max(0, Math.round(ev.durationSec)));
+        speeds.push(ev.speed || 1.0);
+        hours.push(ev.hourOfDay ?? 0);
+        createdMs.push(ev.createdAtMs || nowMs);
+      }
+
+      const evRes = await pool.query(
         `
         INSERT INTO listening_events
           (client_event_id, profile_id, track_id, title, artist, event_type, position_sec, duration_sec, speed, hour_of_day, created_at_ms)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        SELECT * FROM UNNEST(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+          $7::int[], $8::int[], $9::real[], $10::int[], $11::bigint[]
+        )
         ON CONFLICT (profile_id, client_event_id) DO NOTHING
         `,
-        [
-          clientId,
-          profileId,
-          ev.trackId,
-          ev.title,
-          ev.artist,
-          ev.eventType,
-          Math.max(0, Math.round(ev.positionSec)),
-          Math.max(0, Math.round(ev.durationSec)),
-          ev.speed || 1.0,
-          ev.hourOfDay ?? 0,
-          ev.createdAtMs || nowMs,
-        ]
+        [clientIds, profileIds, trackIds, titles, artists, eventTypes, posSecs, durSecs, speeds, hours, createdMs]
       );
-      syncedEvents += res.rowCount ?? 0;
+      syncedEvents = evRes.rowCount ?? 0;
     }
 
+    // Deduplicate metrics per trackId before single UNNEST upsert
+    const metricMap = new Map<string, (typeof songMetrics)[number]>();
     for (const m of songMetrics) {
+      metricMap.set(m.trackId, m);
+    }
+    const dedupMetrics = Array.from(metricMap.values());
+
+    if (dedupMetrics.length > 0) {
       await pool.query(
         `
         INSERT INTO song_metrics
           (profile_id, track_id, title, artist, play_count, complete_count, skip_count, total_listen_time, affinity_score, last_listened_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10 / 1000.0))
+        SELECT
+          p, t, ti, ar, pc, cc, sc, ls, af, to_timestamp(lm / 1000.0)
+        FROM UNNEST(
+          $1::text[], $2::text[], $3::text[], $4::text[],
+          $5::int[], $6::int[], $7::int[], $8::int[], $9::double precision[], $10::bigint[]
+        ) AS u(p, t, ti, ar, pc, cc, sc, ls, af, lm)
         ON CONFLICT (profile_id, track_id) DO UPDATE SET
           title = EXCLUDED.title,
           artist = EXCLUDED.artist,
@@ -207,16 +240,16 @@ export async function ingestPhoneBatch(payload: IngestPayload): Promise<{
           last_listened_at = GREATEST(song_metrics.last_listened_at, EXCLUDED.last_listened_at)
         `,
         [
-          profileId,
-          m.trackId,
-          m.title,
-          m.artist,
-          m.playCount,
-          m.completeCount,
-          m.skipCount,
-          m.totalListenSec,
-          m.affinityScore,
-          m.lastListenedMs || nowMs,
+          dedupMetrics.map(() => profileId),
+          dedupMetrics.map((m) => m.trackId),
+          dedupMetrics.map((m) => m.title),
+          dedupMetrics.map((m) => m.artist),
+          dedupMetrics.map((m) => Math.max(0, Math.round(m.playCount))),
+          dedupMetrics.map((m) => Math.max(0, Math.round(m.completeCount))),
+          dedupMetrics.map((m) => Math.max(0, Math.round(m.skipCount))),
+          dedupMetrics.map((m) => Math.max(0, Math.round(m.totalListenSec))),
+          dedupMetrics.map((m) => m.affinityScore),
+          dedupMetrics.map((m) => m.lastListenedMs || nowMs),
         ]
       );
     }
