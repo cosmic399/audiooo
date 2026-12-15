@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.audiooo.phone.model.AppThemeMode
+import com.audiooo.phone.model.DOWNLOADS_PLAYLIST_ID
 import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
@@ -111,12 +112,13 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Menu Bar with quick Downloads folder shortcut & Theme switcher
+            // Top Menu Bar with quick Downloads folder shortcut, Settings & Theme switcher
             MinimalTopBar(
                 state = state,
                 colors = colors,
                 onToggleMode = { viewModel.switchToRadioMode() },
-                onOpenDownloads = { viewModel.openDownloads(true) },
+                onOpenDownloads = { viewModel.jumpToDownloadsPlaylist() },
+                onOpenSettings = { viewModel.openSettings(true) },
                 onToggleTheme = { viewModel.toggleTheme() }
             )
 
@@ -243,12 +245,17 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                 playlist = pl,
                                 isActive = pl.id == state.activePlaylistId,
                                 isExpanded = expanded,
+                                currentTrackId = state.currentTrack?.id,
+                                downloadingIds = if (pl.isDownloadsFolder) state.downloadingIds else emptyMap(),
+                                allKnownTracks = state.similarTracks + state.searchResults + listOfNotNull(state.currentTrack),
                                 colors = colors,
                                 onToggleExpand = { viewModel.togglePlaylistExpanded(pl.id) },
                                 onPlayAll = { viewModel.startPlaylist(pl, 0) },
                                 onDeletePlaylist = { playlistToDelete = pl },
                                 onTrackClick = { idx -> viewModel.startPlaylist(pl, idx) },
-                                onRemoveTrack = { trackId -> viewModel.removeTrackFromPlaylist(pl.id, trackId) }
+                                onRemoveTrack = { trackId -> viewModel.removeTrackFromPlaylist(pl.id, trackId) },
+                                onCancelDownload = { trackId -> viewModel.cancelDownload(trackId) },
+                                onDeleteDownloads = { ids -> viewModel.deleteDownloadedTracks(ids) }
                             )
                         }
                     }
@@ -256,19 +263,24 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             }
         }
 
-        // Dedicated Downloads Folder Overlay (from top menu ↓ button)
+        // Settings & Listening Stats Overlay
         AnimatedVisibility(
-            visible = state.isDownloadsOpen,
+            visible = state.isSettingsOpen,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut()
         ) {
-            DownloadsOverlayScreen(
+            SettingsOverlayScreen(
                 state = state,
                 colors = colors,
-                onTrackTap = { viewModel.selectTrackForAction(it) },
-                onCancelDownload = { viewModel.cancelDownload(it) },
-                onDeleteSelected = { ids -> viewModel.deleteDownloadedTracks(ids) },
-                onClose = { viewModel.openDownloads(false) }
+                onToggleAnalytics = { viewModel.setAnalyticsEnabled(it) },
+                onSelectPrefetch = { viewModel.setPrefetchMinutes(it) },
+                onSelectDoubleTap = { viewModel.setDoubleTapSeekSec(it) },
+                onToggleSpillover = { viewModel.setPlaylistSpillover(it) },
+                onToggleAutoSimilar = { viewModel.toggleAutoSimilar() },
+                onToggleTheme = { viewModel.toggleTheme() },
+                onSaveProfileId = { viewModel.setProfileId(it) },
+                onResetMetrics = { viewModel.resetMetricsDb() },
+                onClose = { viewModel.openSettings(false) }
             )
         }
 
@@ -402,11 +414,13 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    state.playlists.forEach { pl ->
-                        ActionSheetButton("${pl.name} (${pl.tracks.size})", colors.neonPink, colors) {
-                            viewModel.addTrackToPlaylist(trackToAdd, pl.id)
+                    state.playlists
+                        .filter { !it.isDownloadsFolder && it.id != DOWNLOADS_PLAYLIST_ID }
+                        .forEach { pl ->
+                            ActionSheetButton("${pl.name} (${pl.tracks.size})", colors.neonPink, colors) {
+                                viewModel.addTrackToPlaylist(trackToAdd, pl.id)
+                            }
                         }
-                    }
                 }
             }
         }
@@ -465,6 +479,7 @@ private fun MinimalTopBar(
     colors: AudioooColors,
     onToggleMode: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleTheme: () -> Unit
 ) {
     val sourceLabel = state.activePlaylistId?.let { id ->
@@ -496,7 +511,7 @@ private fun MinimalTopBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Menu shortcut to Downloaded Songs folder
+            // Shortcut directly to Downloads folder in Playlists
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
@@ -526,13 +541,29 @@ private fun MinimalTopBar(
                     .background(colors.surface)
                     .border(1.dp, colors.border, CircleShape)
                     .clickable { onToggleTheme() }
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 Text(
                     text = if (state.themeMode == AppThemeMode.CYBER) "◐ CYBER" else "◐ SPOTIFY",
                     color = colors.textPrimary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .border(1.dp, colors.border, CircleShape)
+                    .clickable { onOpenSettings() }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = "⚙",
+                    color = colors.neonYellow,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
@@ -577,12 +608,14 @@ private fun PlayerDeckSection(
                     .clip(RoundedCornerShape(16.dp))
                     .background(colors.surface)
                     .border(1.dp, colors.border, RoundedCornerShape(16.dp))
-                    .pointerInput(track?.id) {
+                    .pointerInput(track?.id, state.doubleTapSeekSec) {
                         detectTapGestures(
                             onDoubleTap = { offset ->
+                                val sec = state.doubleTapSeekSec
+                                if (sec <= 0) return@detectTapGestures
                                 val isLeft = offset.x < (size.width / 2f)
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.seekBy(if (isLeft) -10_000L else 10_000L)
+                                viewModel.seekBy(if (isLeft) -sec * 1000L else sec * 1000L)
                                 seekPulseSide = if (isLeft) -1 else 1
                                 seekPulseTrigger++
                             }
@@ -596,6 +629,7 @@ private fun PlayerDeckSection(
                     modifier = Modifier.fillMaxSize()
                 )
                 seekPulseSide?.let { side ->
+                    val pulseSec = state.doubleTapSeekSec.coerceAtLeast(10)
                     Box(
                         modifier = Modifier
                             .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
@@ -606,7 +640,7 @@ private fun PlayerDeckSection(
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
-                            text = if (side < 0) "↺ 10s" else "10s ↻",
+                            text = if (side < 0) "↺ ${pulseSec}s" else "${pulseSec}s ↻",
                             color = Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
@@ -836,11 +870,27 @@ private fun PlayerDeckSection(
                 colors = colors,
                 onClick = { viewModel.cycleSpeed() }
             )
+            val inPlaylistMode = state.activePlaylistId != null
             MinimalPill(
-                text = "∞ Auto",
-                textColor = if (state.autoNextSimilar) colors.neonGreen else colors.textMuted,
+                text = when {
+                    inPlaylistMode && state.playlistSpilloverToSimilar -> "∞ List→Sim"
+                    inPlaylistMode -> "∞ Playlist"
+                    state.autoNextSimilar -> "∞ Similar"
+                    else -> "∞ Off"
+                },
+                textColor = when {
+                    inPlaylistMode -> colors.neonYellow
+                    state.autoNextSimilar -> colors.neonGreen
+                    else -> colors.textMuted
+                },
                 colors = colors,
-                onClick = { viewModel.toggleAutoSimilar() }
+                onClick = {
+                    if (inPlaylistMode) {
+                        viewModel.setPlaylistSpillover(!state.playlistSpilloverToSimilar)
+                    } else {
+                        viewModel.toggleAutoSimilar()
+                    }
+                }
             )
             Box(
                 modifier = Modifier
@@ -1159,16 +1209,21 @@ private fun DownloadedSongRow(
 }
 
 @Composable
-private fun DownloadsOverlayScreen(
+private fun SettingsOverlayScreen(
     state: PlayerUiState,
     colors: AudioooColors,
-    onTrackTap: (Track) -> Unit,
-    onCancelDownload: (String) -> Unit,
-    onDeleteSelected: (Set<String>) -> Unit,
+    onToggleAnalytics: (Boolean) -> Unit,
+    onSelectPrefetch: (Int) -> Unit,
+    onSelectDoubleTap: (Int) -> Unit,
+    onToggleSpillover: (Boolean) -> Unit,
+    onToggleAutoSimilar: () -> Unit,
+    onToggleTheme: () -> Unit,
+    onSaveProfileId: (String) -> Unit,
+    onResetMetrics: () -> Unit,
     onClose: () -> Unit
 ) {
-    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
-    val inMultiSelect = selectedIds.isNotEmpty()
+    var profileInput by remember(state.profileId) { mutableStateOf(state.profileId) }
+    var confirmReset by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1181,129 +1236,226 @@ private fun DownloadsOverlayScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(
-                    text = if (inMultiSelect) "${selectedIds.size} selected" else "Downloads",
-                    color = colors.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = if (inMultiSelect) "Tap songs to select/unselect" else "Download/Audiooo • ${state.downloadedTracks.size} offline",
-                    color = colors.neonGreen,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
-            if (inMultiSelect) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MinimalPill("All", colors.neonBlue, colors) {
-                        selectedIds = state.downloadedTracks.map { it.id }.toSet()
-                    }
-                    MinimalPill("Delete", colors.neonPink, colors) {
-                        onDeleteSelected(selectedIds)
-                        selectedIds = emptySet()
-                    }
-                    MinimalPill("Cancel", colors.textMuted, colors) {
-                        selectedIds = emptySet()
-                    }
-                }
-            } else {
-                MinimalPill("Done", colors.textPrimary, colors) { onClose() }
-            }
+            Text("Settings", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            MinimalPill("Done", colors.textPrimary, colors) { onClose() }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
-            // In-flight downloads with 1-tap cancel
-            items(state.downloadingIds.entries.toList(), key = { "dl_active_${it.key}" }) { (id, pct) ->
-                val title = state.similarTracks.firstOrNull { it.id == id }?.title
-                    ?: state.searchResults.firstOrNull { it.id == id }?.title
-                    ?: state.currentTrack?.takeIf { it.id == id }?.title
-                    ?: "Downloading..."
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.neonGreen.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 28.dp)
+        ) {
+            item {
+                SettingsSectionCard(title = "Cache & Playback", colors = colors) {
                     Text(
-                        text = title,
-                        color = colors.textPrimary,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        text = "Sliding Lookahead Window",
+                        color = colors.textMuted,
+                        fontSize = 12.sp
                     )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${(pct * 100).toInt()}%",
-                            color = colors.neonGreen,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(colors.surfaceElevated)
-                                .border(1.dp, colors.neonPink.copy(alpha = 0.65f), CircleShape)
-                                .clickable { onCancelDownload(id) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "✕ Cancel",
-                                color = colors.neonPink,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(10 to "10m", 25 to "25m", 0 to "Full").forEach { (mins, label) ->
+                            val selected = state.prefetchMinutes == mins
+                            TabChip(
+                                label = label,
+                                selected = selected,
+                                activeColor = colors.neonBlue,
+                                colors = colors
+                            ) { onSelectPrefetch(mins) }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Poster Double-Tap Skip",
+                        color = colors.textMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0 to "Off", 10 to "10s", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
+                            TabChip(
+                                label = label,
+                                selected = state.doubleTapSeekSec == sec,
+                                activeColor = colors.neonYellow,
+                                colors = colors
+                            ) { onSelectDoubleTap(sec) }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SettingsToggleRow(
+                        label = "Playlist End → Similar",
+                        valueText = if (state.playlistSpilloverToSimilar) "Spillover" else "Loop List",
+                        accent = colors.neonYellow,
+                        colors = colors
+                    ) { onToggleSpillover(!state.playlistSpilloverToSimilar) }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        label = "Auto-Next Similar Radio",
+                        valueText = if (state.autoNextSimilar) "ON" else "OFF",
+                        accent = colors.neonGreen,
+                        colors = colors
+                    ) { onToggleAutoSimilar() }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        label = "Theme",
+                        valueText = state.themeMode.name,
+                        accent = colors.neonPink,
+                        colors = colors
+                    ) { onToggleTheme() }
                 }
             }
 
-            if (state.downloadedTracks.isEmpty() && state.downloadingIds.isEmpty()) {
-                item {
-                    Text(
-                        text = "No downloaded songs yet. Tap ↓ on any song to save it to Download/Audiooo.\n\nTip: Long-press any downloaded song later to multi-select and delete.",
-                        color = colors.textMuted,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(vertical = 20.dp)
-                    )
-                }
-            } else {
-                items(state.downloadedTracks, key = { "dl_${it.id}" }) { track ->
-                    val isSel = track.id in selectedIds
-                    DownloadedSongRow(
-                        track = track,
-                        isCurrent = track.id == state.currentTrack?.id,
-                        isMultiSelectMode = inMultiSelect,
-                        isSelected = isSel,
-                        colors = colors,
-                        onClick = {
-                            if (inMultiSelect) {
-                                selectedIds = if (isSel) selectedIds - track.id else selectedIds + track.id
-                            } else {
-                                onTrackTap(track)
-                            }
-                        },
-                        onLongClick = {
-                            selectedIds = if (isSel) selectedIds - track.id else selectedIds + track.id
+            item {
+                SettingsSectionCard(title = "Listening Database", colors = colors) {
+                    SettingsToggleRow(
+                        label = "Collect Listening Metrics",
+                        valueText = if (state.analyticsEnabled) "ON" else "OFF",
+                        accent = colors.neonGreen,
+                        colors = colors
+                    ) { onToggleAnalytics(!state.analyticsEnabled) }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = profileInput,
+                            onValueChange = { profileInput = it },
+                            label = { Text("Profile ID", fontSize = 11.sp) },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary,
+                                focusedBorderColor = colors.neonBlue,
+                                unfocusedBorderColor = colors.border
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        MinimalPill("Save", colors.neonBlue, colors) {
+                            onSaveProfileId(profileInput)
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    val m = state.metricsSummary
+                    val mins = m.totalListenSec / 60L
+                    Text(
+                        text = "${m.totalPlays} plays • ${m.totalCompletes} completes • ${m.totalSkips} skips • ${mins}m • ${m.totalEvents} events",
+                        color = colors.neonBlue,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
                     )
+
+                    if (m.topTracks.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Top Ranked Tracks", color = colors.textMuted, fontSize = 11.sp)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        m.topTracks.forEach { tm ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = tm.title,
+                                    color = colors.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "%.1f pts".format(tm.affinityScore),
+                                    color = colors.neonGreen,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    MinimalPill("Reset Metrics DB", colors.neonPink, colors) {
+                        confirmReset = true
+                    }
                 }
             }
         }
+    }
+
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textMuted,
+            title = { Text("Reset Listening DB?") },
+            text = { Text("Clears recorded events and song affinity scores on this phone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onResetMetrics()
+                    confirmReset = false
+                }) {
+                    Text("Reset", color = colors.neonPink, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmReset = false }) {
+                    Text("Cancel", color = colors.textPrimary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    colors: AudioooColors,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .padding(14.dp)
+    ) {
+        Text(
+            text = title,
+            color = colors.textPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        content()
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    label: String,
+    valueText: String,
+    accent: Color,
+    colors: AudioooColors,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = colors.textPrimary, fontSize = 13.sp)
+        MinimalPill(valueText, accent, colors, onClick = onClick)
     }
 }
 
@@ -1345,25 +1497,42 @@ private fun CreatePlaylistRow(colors: AudioooColors, onCreate: (String) -> Unit)
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlaylistCard(
     playlist: Playlist,
     isActive: Boolean,
     isExpanded: Boolean,
+    currentTrackId: String?,
+    downloadingIds: Map<String, Float>,
+    allKnownTracks: List<Track>,
     colors: AudioooColors,
     onToggleExpand: () -> Unit,
     onPlayAll: () -> Unit,
     onDeletePlaylist: () -> Unit,
     onTrackClick: (Int) -> Unit,
-    onRemoveTrack: (String) -> Unit
+    onRemoveTrack: (String) -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onDeleteDownloads: (Set<String>) -> Unit
 ) {
+    var selectedDownloadIds by remember(playlist.id) { mutableStateOf(emptySet<String>()) }
+    val inMultiSelect = playlist.isDownloadsFolder && selectedDownloadIds.isNotEmpty()
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
-            .border(1.dp, if (isActive) colors.neonYellow else Color.Transparent, RoundedCornerShape(12.dp))
+            .border(
+                1.dp,
+                when {
+                    isActive -> colors.neonYellow
+                    playlist.isDownloadsFolder -> colors.neonGreen.copy(alpha = 0.35f)
+                    else -> Color.Transparent
+                },
+                RoundedCornerShape(12.dp)
+            )
     ) {
         Row(
             modifier = Modifier
@@ -1380,7 +1549,12 @@ private fun PlaylistCard(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(playlist.name, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text("${playlist.tracks.size} tracks", color = colors.textMuted, fontSize = 12.sp)
+                val sub = if (playlist.isDownloadsFolder) {
+                    "${playlist.tracks.size} offline songs"
+                } else {
+                    "${playlist.tracks.size} tracks"
+                }
+                Text(sub, color = if (playlist.isDownloadsFolder) colors.neonGreen else colors.textMuted, fontSize = 12.sp)
             }
             Text(
                 text = "▶",
@@ -1390,53 +1564,150 @@ private fun PlaylistCard(
                     .clickable { onPlayAll() }
                     .padding(8.dp)
             )
-            Text(
-                text = "✕",
-                color = colors.textMuted,
-                fontSize = 14.sp,
-                modifier = Modifier
-                    .clickable { onDeletePlaylist() }
-                    .padding(8.dp)
-            )
+            if (!playlist.isDownloadsFolder) {
+                Text(
+                    text = "✕",
+                    color = colors.textMuted,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clickable { onDeletePlaylist() }
+                        .padding(8.dp)
+                )
+            }
         }
 
-        if (isExpanded && playlist.tracks.isNotEmpty()) {
+        if (isExpanded) {
             Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
-                playlist.tracks.forEachIndexed { idx, track ->
+                if (playlist.isDownloadsFolder && inMultiSelect) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onTrackClick(idx) }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TrackThumbnail(url = track.thumbnailUrl, size = 34.dp, colors = colors)
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${selectedDownloadIds.size} selected",
+                            color = colors.neonPink,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MinimalPill("All", colors.neonBlue, colors) {
+                            selectedDownloadIds = playlist.tracks.map { it.id }.toSet()
+                        }
+                        MinimalPill("Delete", colors.neonPink, colors) {
+                            onDeleteDownloads(selectedDownloadIds)
+                            selectedDownloadIds = emptySet()
+                        }
+                        MinimalPill("Cancel", colors.textMuted, colors) {
+                            selectedDownloadIds = emptySet()
+                        }
+                    }
+                }
+
+                if (playlist.isDownloadsFolder && downloadingIds.isNotEmpty()) {
+                    downloadingIds.forEach { (id, pct) ->
+                        val title = allKnownTracks.firstOrNull { it.id == id }?.title ?: "Downloading..."
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceElevated)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = track.title,
-                                color = colors.textPrimary,
-                                fontSize = 13.sp,
+                                text = "↓ $title (${(pct * 100).toInt()}%)",
+                                color = colors.neonGreen,
+                                fontSize = 12.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                             Text(
-                                text = track.artist,
-                                color = colors.textMuted,
+                                text = "✕ Cancel",
+                                color = colors.neonPink,
                                 fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable { onCancelDownload(id) }
+                                    .padding(4.dp)
                             )
                         }
-                        Text(
-                            text = "✕",
-                            color = colors.textMuted,
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .clickable { onRemoveTrack(track.id) }
-                                .padding(6.dp)
+                    }
+                }
+
+                if (playlist.tracks.isEmpty() && downloadingIds.isEmpty()) {
+                    Text(
+                        text = if (playlist.isDownloadsFolder)
+                            "No downloaded songs yet. Tap ↓ on any track — long-press here to multi-select & delete."
+                        else
+                            "No tracks in this playlist yet.",
+                        color = colors.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    )
+                } else if (playlist.isDownloadsFolder) {
+                    playlist.tracks.forEachIndexed { idx, track ->
+                        val isSel = track.id in selectedDownloadIds
+                        DownloadedSongRow(
+                            track = track,
+                            isCurrent = track.id == currentTrackId,
+                            isMultiSelectMode = inMultiSelect,
+                            isSelected = isSel,
+                            colors = colors,
+                            onClick = {
+                                if (inMultiSelect) {
+                                    selectedDownloadIds = if (isSel) selectedDownloadIds - track.id else selectedDownloadIds + track.id
+                                } else {
+                                    onTrackClick(idx)
+                                }
+                            },
+                            onLongClick = {
+                                selectedDownloadIds = if (isSel) selectedDownloadIds - track.id else selectedDownloadIds + track.id
+                            }
                         )
+                    }
+                } else {
+                    playlist.tracks.forEachIndexed { idx, track ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onTrackClick(idx) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            TrackThumbnail(url = track.thumbnailUrl, size = 34.dp, colors = colors)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = track.title,
+                                    color = if (track.id == currentTrackId) colors.neonPink else colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = track.artist,
+                                    color = colors.textMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "✕",
+                                color = colors.textMuted,
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .clickable { onRemoveTrack(track.id) }
+                                    .padding(6.dp)
+                            )
+                        }
                     }
                 }
             }

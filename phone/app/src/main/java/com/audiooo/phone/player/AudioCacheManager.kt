@@ -14,6 +14,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -41,7 +42,7 @@ data class DownloadedFileResult(
 object AudioCacheManager {
 
     private const val MAX_CACHE_BYTES = 150L * 1024L * 1024L // 150 MB LRU disk cap for ephemeral streams
-    private const val MAX_PREFETCH_SECONDS = 1500L // 25-minute cap for long tracks
+    const val DEFAULT_PREFETCH_WINDOW_SEC = 1500L // 25-minute sliding window for long tracks
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
@@ -80,6 +81,48 @@ object AudioCacheManager {
         val cachedBytes = runCatching { getCache(context).getCachedBytes(key, 0L, 64L * 1024L) }
             .getOrDefault(0L)
         return cachedBytes > 0L
+    }
+
+    private fun estimateBytesPerSec(
+        track: Track,
+        contentLength: Long,
+        effectiveDurationMs: Long
+    ): Long {
+        if (contentLength > 0L && effectiveDurationMs > 1000L) {
+            return (contentLength * 1000L / effectiveDurationMs).coerceIn(4_000L, 128_000L)
+        }
+        return (track.streamBitrateKbps.coerceIn(64, 320) * 1000L) / 8L
+    }
+
+    /**
+     * Returns approximate cached seconds available ahead of [positionMs].
+     */
+    fun getCachedRunwaySecondsAhead(
+        context: Context,
+        track: Track,
+        positionMs: Long,
+        durationMs: Long,
+        windowSeconds: Long = DEFAULT_PREFETCH_WINDOW_SEC
+    ): Long {
+        val key = cacheKeyFor(track.id)
+        val cache = getCache(context)
+        val effectiveDurMs = durationMs.takeIf { it > 0L } ?: (track.durationSec * 1000L)
+        val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        val bytesPerSec = estimateBytesPerSec(track, contentLength, effectiveDurMs)
+        if (bytesPerSec <= 0L) return 0L
+
+        val checkWindowSec = if (windowSeconds <= 0L) DEFAULT_PREFETCH_WINDOW_SEC else windowSeconds
+        val startByte = ((positionMs.coerceAtLeast(0L) / 1000.0) * bytesPerSec).toLong()
+        val maxCheckBytes = bytesPerSec * checkWindowSec
+        val lookahead = if (contentLength > 0L) {
+            (contentLength - startByte).coerceIn(0L, maxCheckBytes)
+        } else {
+            maxCheckBytes
+        }
+        if (lookahead <= 0L) return checkWindowSec
+
+        val cachedAhead = runCatching { cache.getCachedBytes(key, startByte, lookahead) }.getOrDefault(0L)
+        return cachedAhead / bytesPerSec
     }
 
     @kotlin.OptIn(ExperimentalCoilApi::class)
@@ -152,31 +195,54 @@ object AudioCacheManager {
     }
 
     /**
-     * Caches full audio for songs <= 25 min, or first 25 minutes for long mixes/podcasts.
+     * Sliding-window prefetch:
+     * - Tracks <= [windowSeconds] (or [windowSeconds] <= 0 for full mode) cache 100% from byte 0.
+     * - Longer tracks cache [windowSeconds] ahead from [startPositionMs], skipping bytes already on disk.
      */
-    suspend fun prefetchTrackWith25MinCap(
+    suspend fun prefetchSlidingWindow(
         context: Context,
         track: Track,
-        streamUrl: String
+        streamUrl: String,
+        startPositionMs: Long = 0L,
+        windowSeconds: Long = DEFAULT_PREFETCH_WINDOW_SEC
     ) = withContext(Dispatchers.IO) {
         val key = cacheKeyFor(track.id)
         val cache = getCache(context)
-        if (cache.getCachedBytes(key, 0L, 64L * 1024L) > 512L * 1024L) {
-            return@withContext
+        val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        val effectiveDurMs = track.durationSec * 1000L
+        val bytesPerSec = estimateBytesPerSec(track, contentLength, effectiveDurMs)
+
+        val cacheFullTrack = windowSeconds <= 0L || (track.durationSec in 1L..windowSeconds)
+        val startByte = if (cacheFullTrack || startPositionMs <= 0L) {
+            0L
+        } else {
+            ((startPositionMs.coerceAtLeast(0L) / 1000.0) * bytesPerSec).toLong()
         }
 
-        val lengthBytes = if (track.durationSec in 1..MAX_PREFETCH_SECONDS) {
+        val lengthBytes = if (cacheFullTrack) {
             C.LENGTH_UNSET.toLong()
         } else {
-            val bps = (track.streamBitrateKbps.coerceIn(64, 320) * 1000L) / 8L
-            bps * MAX_PREFETCH_SECONDS
+            val targetBytes = bytesPerSec * windowSeconds
+            if (contentLength > 0L) {
+                (contentLength - startByte).coerceIn(1L, targetBytes)
+            } else {
+                targetBytes
+            }
+        }
+
+        val probeBytes = if (lengthBytes > 0L) lengthBytes.coerceAtMost(256L * 1024L) else 256L * 1024L
+        if (cache.getCachedBytes(key, startByte, probeBytes) >= probeBytes &&
+            lengthBytes > 0L &&
+            cache.getCachedBytes(key, startByte, lengthBytes) >= (lengthBytes * 9L) / 10L
+        ) {
+            return@withContext
         }
 
         val dataSource = provideCacheDataSourceFactory(context).createDataSource()
         val dataSpec = DataSpec.Builder()
             .setUri(Uri.parse(streamUrl))
             .setKey(key)
-            .setPosition(0L)
+            .setPosition(startByte)
             .setLength(lengthBytes)
             .build()
 

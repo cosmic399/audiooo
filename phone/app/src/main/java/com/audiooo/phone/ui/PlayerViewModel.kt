@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import com.audiooo.phone.model.AppThemeMode
 import com.audiooo.phone.model.ChatMessage
 import com.audiooo.phone.model.FeedTab
+import com.audiooo.phone.model.MetricsSummary
 import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
@@ -23,6 +24,7 @@ data class PlayerUiState(
     val isLoop: Boolean = false,
     val orderMode: OrderMode = OrderMode.IN_ORDER,
     val autoNextSimilar: Boolean = true,
+    val playlistSpilloverToSimilar: Boolean = false,
     val activeFeedTab: FeedTab = FeedTab.SIMILAR,
     val activePlaylistId: String? = null,
     val queue: List<Track> = emptyList(),
@@ -38,7 +40,12 @@ data class PlayerUiState(
     val isSearching: Boolean = false,
     val isSearchOpen: Boolean = false,
     val isAiOpen: Boolean = false,
-    val isDownloadsOpen: Boolean = false,
+    val isSettingsOpen: Boolean = false,
+    val analyticsEnabled: Boolean = true,
+    val prefetchMinutes: Int = 25,
+    val doubleTapSeekSec: Int = 10,
+    val profileId: String = "local-user",
+    val metricsSummary: MetricsSummary = MetricsSummary(),
     val selectedTrackForAction: Track? = null,
     val trackForPlaylistPicker: Track? = null,
     val toastMessage: String? = null,
@@ -62,7 +69,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playTrack(
         track: Track,
-        addToQueueIfMissing: Boolean = true,
+        addToQueueIfMissing: Boolean = false,
         clearPlaylistIfOutside: Boolean = true,
         forceOnlineRefresh: Boolean = false
     ) = PlaybackCoordinator.playTrack(track, addToQueueIfMissing, clearPlaylistIfOutside, forceOnlineRefresh)
@@ -77,6 +84,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleLoop() = PlaybackCoordinator.toggleLoop()
     fun toggleOrderMode() = PlaybackCoordinator.toggleOrderMode()
     fun toggleAutoSimilar() = PlaybackCoordinator.toggleAutoSimilar()
+    fun setPlaylistSpillover(spillover: Boolean) = PlaybackCoordinator.setPlaylistSpillover(spillover)
     fun toggleTheme() = PlaybackCoordinator.toggleTheme()
     fun setFeedTab(tab: FeedTab) = PlaybackCoordinator.setFeedTab(tab)
     fun addToQueue(track: Track) = PlaybackCoordinator.addToQueue(track)
@@ -91,6 +99,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun deletePlaylist(playlistId: String) = PlaybackCoordinator.deletePlaylist(playlistId)
     fun startPlaylist(playlist: Playlist, startIndex: Int = 0) = PlaybackCoordinator.startPlaylist(playlist, startIndex)
     fun switchToRadioMode() = PlaybackCoordinator.switchToRadioMode()
+    fun jumpToDownloadsPlaylist() = PlaybackCoordinator.jumpToDownloadsPlaylist()
     fun downloadCurrentOrTrack(track: Track? = ui.value.currentTrack) = PlaybackCoordinator.downloadCurrentOrTrack(track)
     fun cancelDownload(trackId: String) = PlaybackCoordinator.cancelDownload(trackId)
     fun deleteDownloadedTrack(track: Track) = PlaybackCoordinator.deleteDownloadedTrack(track)
@@ -99,7 +108,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun searchYouTube(query: String) = PlaybackCoordinator.searchYouTube(query)
     fun openSearch(open: Boolean) = PlaybackCoordinator.openSearch(open)
     fun openAi(open: Boolean) = PlaybackCoordinator.openAi(open)
-    fun openDownloads(open: Boolean) = PlaybackCoordinator.openDownloads(open)
+    fun openSettings(open: Boolean) = PlaybackCoordinator.openSettings(open)
+    fun setAnalyticsEnabled(enabled: Boolean) = PlaybackCoordinator.setAnalyticsEnabled(enabled)
+    fun setPrefetchMinutes(minutes: Int) = PlaybackCoordinator.setPrefetchMinutes(minutes)
+    fun setDoubleTapSeekSec(sec: Int) = PlaybackCoordinator.setDoubleTapSeekSec(sec)
+    fun setProfileId(profileId: String) = PlaybackCoordinator.setProfileId(profileId)
+    fun resetMetricsDb() = PlaybackCoordinator.resetMetricsDb()
     fun selectTrackForAction(track: Track?) = PlaybackCoordinator.selectTrackForAction(track)
     fun openPlaylistPickerFor(track: Track?) = PlaybackCoordinator.openPlaylistPickerFor(track)
     fun sendNekoPrompt(raw: String) = PlaybackCoordinator.sendNekoPrompt(raw)

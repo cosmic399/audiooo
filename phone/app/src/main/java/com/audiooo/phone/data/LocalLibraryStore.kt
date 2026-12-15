@@ -47,6 +47,38 @@ class LocalLibraryStore(context: Context) {
             .getOrDefault(OrderMode.IN_ORDER)
     }
 
+    fun savePrefetchMinutes(minutes: Int) {
+        prefs.edit().putInt(KEY_PREFETCH_MINUTES, minutes).apply()
+    }
+
+    fun loadPrefetchMinutes(): Int = prefs.getInt(KEY_PREFETCH_MINUTES, 25)
+
+    fun saveAnalyticsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ANALYTICS_ENABLED, enabled).apply()
+    }
+
+    fun loadAnalyticsEnabled(): Boolean = prefs.getBoolean(KEY_ANALYTICS_ENABLED, true)
+
+    fun saveDoubleTapSeekSec(sec: Int) {
+        prefs.edit().putInt(KEY_DOUBLE_TAP_SEEK_SEC, sec).apply()
+    }
+
+    fun loadDoubleTapSeekSec(): Int = prefs.getInt(KEY_DOUBLE_TAP_SEEK_SEC, 10)
+
+    fun saveProfileId(profileId: String) {
+        val clean = profileId.trim().ifBlank { "local-user" }
+        prefs.edit().putString(KEY_PROFILE_ID, clean).apply()
+    }
+
+    fun loadProfileId(): String =
+        prefs.getString(KEY_PROFILE_ID, "local-user")?.ifBlank { "local-user" } ?: "local-user"
+
+    fun savePlaylistLoopSpillover(spillover: Boolean) {
+        prefs.edit().putBoolean(KEY_PLAYLIST_SPILLOVER, spillover).apply()
+    }
+
+    fun loadPlaylistLoopSpillover(): Boolean = prefs.getBoolean(KEY_PLAYLIST_SPILLOVER, false)
+
     fun saveQueueState(
         queue: List<Track>,
         queueIndex: Int,
@@ -193,5 +225,10 @@ class LocalLibraryStore(context: Context) {
         private const val KEY_DOWNLOADED_TRACKS = "downloaded_tracks_v1"
         private const val KEY_PLAYLISTS = "playlists_json"
         private const val KEY_SEARCH_SESSION = "search_session"
+        private const val KEY_PREFETCH_MINUTES = "prefetch_minutes"
+        private const val KEY_ANALYTICS_ENABLED = "analytics_enabled"
+        private const val KEY_DOUBLE_TAP_SEEK_SEC = "double_tap_seek_sec"
+        private const val KEY_PROFILE_ID = "profile_id"
+        private const val KEY_PLAYLIST_SPILLOVER = "playlist_spillover"
     }
 }

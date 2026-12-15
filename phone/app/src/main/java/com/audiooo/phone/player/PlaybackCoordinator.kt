@@ -15,10 +15,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.audiooo.phone.data.ListeningDatabase
 import com.audiooo.phone.data.LocalLibraryStore
 import com.audiooo.phone.data.YouTubeRepository
 import com.audiooo.phone.model.AppThemeMode
 import com.audiooo.phone.model.ChatMessage
+import com.audiooo.phone.model.DOWNLOADS_PLAYLIST_ID
 import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
 import com.audiooo.phone.model.Playlist
@@ -45,6 +47,7 @@ object PlaybackCoordinator {
 
     private lateinit var appContext: Context
     private lateinit var store: LocalLibraryStore
+    private lateinit var listeningDb: ListeningDatabase
     private lateinit var audioManager: AudioManager
     private lateinit var powerManager: PowerManager
 
@@ -58,9 +61,11 @@ object PlaybackCoordinator {
     private var mediaController: MediaController? = null
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
+    private var windowPrefetchJob: Job? = null
     private var tickerJob: Job? = null
     private val downloadJobs = ConcurrentHashMap<String, Job>()
     private var stagedNextTrack: Track? = null
+    private var stagedNextClearsPlaylist: Boolean = false
     private var pendingResumeSeekMs: Long = 0L
     private var initialized = false
 
@@ -70,6 +75,7 @@ object PlaybackCoordinator {
             if (initialized) return
             appContext = context.applicationContext
             store = LocalLibraryStore(appContext)
+            listeningDb = ListeningDatabase(appContext)
             audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
 
@@ -92,11 +98,18 @@ object PlaybackCoordinator {
             val restoredCurrent = restoredQueue.getOrNull(restoredIdx) ?: savedResults.firstOrNull()
             pendingResumeSeekMs = savedQueue.positionMs
 
+            val customPlaylists = store.loadPlaylists().filter { it.id != DOWNLOADS_PLAYLIST_ID }
+            val initialPlaylists = withDownloadsPlaylist(customPlaylists, verifiedDownloads)
+            val initialMetrics = runCatching { listeningDb.getSummary() }.getOrDefault(
+                com.audiooo.phone.model.MetricsSummary()
+            )
+
             _ui.value = PlayerUiState(
                 themeMode = store.loadTheme(),
                 autoNextSimilar = store.loadAutoSimilar(),
+                playlistSpilloverToSimilar = store.loadPlaylistLoopSpillover(),
                 orderMode = store.loadOrderMode(),
-                playlists = store.loadPlaylists(),
+                playlists = initialPlaylists,
                 volumePercent = readSystemVolumeFraction(),
                 speed = savedQueue.speed,
                 isLoop = savedQueue.isLoop,
@@ -110,6 +123,11 @@ object PlaybackCoordinator {
                 searchResults = savedResults,
                 similarTracks = savedResults,
                 currentTrack = restoredCurrent,
+                analyticsEnabled = store.loadAnalyticsEnabled(),
+                prefetchMinutes = store.loadPrefetchMinutes(),
+                doubleTapSeekSec = store.loadDoubleTapSeekSec(),
+                profileId = store.loadProfileId(),
+                metricsSummary = initialMetrics,
                 ephemeralCacheBytes = AudioCacheManager.getEphemeralCacheBytes(appContext)
             )
 
@@ -140,29 +158,29 @@ object PlaybackCoordinator {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val newId = mediaItem?.mediaId ?: return
-            if (_ui.value.currentTrack?.id == newId) return
+            val previousTrack = _ui.value.currentTrack
+            if (previousTrack?.id == newId) return
+
+            previousTrack?.let { prev ->
+                recordMetricEvent(prev, ListeningDatabase.EVENT_COMPLETE)
+            }
 
             // Native gapless handoff inside ExoPlayer (works reliably even with screen locked!)
             val staged = stagedNextTrack?.takeIf { it.id == newId }
+            val clearPlaylist = stagedNextClearsPlaylist
             _ui.update { state ->
                 val existingIdx = state.queue.indexOfFirst { it.id == newId }
                 val matched = staged
                     ?: (if (existingIdx >= 0) state.queue[existingIdx] else null)
                     ?: state.similarTracks.firstOrNull { it.id == newId }
                     ?: state.downloadedTracks.firstOrNull { it.id == newId }
+                    ?: state.playlists.asSequence().flatMap { it.tracks.asSequence() }.firstOrNull { it.id == newId }
                     ?: return@update state
 
-                val updatedQueue = if (existingIdx >= 0) {
-                    state.queue
-                } else {
-                    val insertPos = (state.queueIndex + 1).coerceIn(0, state.queue.size)
-                    state.queue.toMutableList().apply { add(insertPos, matched) }
-                }
-                val newIdx = updatedQueue.indexOfFirst { it.id == newId }
                 state.copy(
                     currentTrack = matched,
-                    queue = updatedQueue,
-                    queueIndex = newIdx,
+                    queueIndex = if (existingIdx >= 0) existingIdx else state.queueIndex,
+                    activePlaylistId = if (clearPlaylist) null else state.activePlaylistId,
                     positionMs = 0L,
                     durationMs = activePlayer?.duration?.coerceAtLeast(0L) ?: (matched.durationSec * 1000L),
                     isBuffering = false
@@ -170,11 +188,13 @@ object PlaybackCoordinator {
             }
 
             stagedNextTrack = null
+            stagedNextClearsPlaylist = false
             flushStateSync(synchronous = false)
 
-            // Refresh similar feed & stage the next song after this one
+            // Record start & stage the next song
             _ui.value.currentTrack?.let { current ->
-                schedulePrefetchAndStageNext(current, refreshRelated = true)
+                recordMetricEvent(current, ListeningDatabase.EVENT_PLAY_START)
+                schedulePrefetchAndStageNext(current, refreshRelated = _ui.value.activePlaylistId == null)
             }
         }
 
@@ -240,8 +260,81 @@ object PlaybackCoordinator {
             synchronous = synchronous
         )
         if (synchronous) {
-            store.savePlaylists(state.playlists, synchronous = true)
+            saveCustomPlaylistsOnly(state.playlists, synchronous = true)
             store.saveDownloadedTracks(state.downloadedTracks, synchronous = true)
+        }
+    }
+
+    private fun withDownloadsPlaylist(customPlaylists: List<Playlist>, downloads: List<Track>): List<Playlist> {
+        val dlFolder = Playlist(
+            id = DOWNLOADS_PLAYLIST_ID,
+            name = "Downloads",
+            tracks = downloads,
+            isDownloadsFolder = true
+        )
+        return listOf(dlFolder) + customPlaylists.filter { it.id != DOWNLOADS_PLAYLIST_ID && !it.isDownloadsFolder }
+    }
+
+    private fun saveCustomPlaylistsOnly(playlists: List<Playlist>, synchronous: Boolean = false) {
+        val customOnly = playlists.filter { it.id != DOWNLOADS_PLAYLIST_ID && !it.isDownloadsFolder }
+        store.savePlaylists(customOnly, synchronous = synchronous)
+    }
+
+    private fun activeWindowSeconds(): Long {
+        val mins = _ui.value.prefetchMinutes
+        return if (mins <= 0) 0L else mins.toLong() * 60L
+    }
+
+    private fun recordMetricEvent(track: Track, eventType: String, listenDeltaSec: Long = 0L) {
+        if (!initialized || !_ui.value.analyticsEnabled) return
+        val state = _ui.value
+        val posSec = (state.positionMs / 1000L).coerceAtLeast(0L)
+        engineScope.launch(Dispatchers.IO) {
+            runCatching {
+                listeningDb.recordEvent(
+                    profileId = state.profileId,
+                    track = track,
+                    eventType = eventType,
+                    positionSec = posSec,
+                    speed = state.speed,
+                    listenDeltaSec = listenDeltaSec
+                )
+                val summary = listeningDb.getSummary()
+                _ui.update { it.copy(metricsSummary = summary) }
+            }
+        }
+    }
+
+    private fun ensureSlidingWindowAhead(track: Track, posMs: Long, durMs: Long) {
+        if (track.localUri != null) return
+        val windowSec = activeWindowSeconds()
+        if (windowSec <= 0L) return
+        if (track.durationSec in 1L..windowSec) return
+        if (!YouTubeRepository.isOnline(appContext)) return
+
+        val runwayThreshold = (windowSec / 2L).coerceAtMost(600L) // Refill below 10 min for 25m window
+        val runwayAhead = AudioCacheManager.getCachedRunwaySecondsAhead(
+            context = appContext,
+            track = track,
+            positionMs = posMs,
+            durationMs = durMs,
+            windowSeconds = windowSec
+        )
+        if (runwayAhead >= runwayThreshold) return
+
+        windowPrefetchJob?.cancel()
+        windowPrefetchJob = engineScope.launch {
+            val streamUrl = track.streamUrl
+                ?: runCatching { YouTubeRepository.resolveAudioStream(track).streamUrl }.getOrNull()
+                ?: return@launch
+            AudioCacheManager.prefetchSlidingWindow(
+                context = appContext,
+                track = track,
+                streamUrl = streamUrl,
+                startPositionMs = posMs,
+                windowSeconds = windowSec
+            )
+            refreshCacheMetrics()
         }
     }
 
@@ -308,6 +401,12 @@ object PlaybackCoordinator {
                     if (tickCount % 10 == 0) {
                         flushStateSync(synchronous = false)
                     }
+                    if (tickCount % 60 == 0) {
+                        _ui.value.currentTrack?.let { curTrack ->
+                            recordMetricEvent(curTrack, ListeningDatabase.EVENT_LISTEN_TICK, listenDeltaSec = 30L)
+                            ensureSlidingWindowAhead(curTrack, cur, dur)
+                        }
+                    }
                 }
                 delay(500L)
             }
@@ -338,6 +437,13 @@ object PlaybackCoordinator {
         forceOnlineRefresh: Boolean = false,
         resumeFromMs: Long = 0L
     ) {
+        val prevTrack = _ui.value.currentTrack
+        val prevPosMs = activePlayer?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
+        if (prevTrack != null && prevTrack.id != track.id && prevPosMs in 1_000L..20_000L) {
+            recordMetricEvent(prevTrack, ListeningDatabase.EVENT_SKIP_EARLY)
+        }
+        recordMetricEvent(track, ListeningDatabase.EVENT_PLAY_START)
+
         ensureServiceConnected()
         playJob?.cancel()
         playJob = engineScope.launch {
@@ -456,7 +562,14 @@ object PlaybackCoordinator {
         prefetchJob?.cancel()
         prefetchJob = engineScope.launch {
             if (!currentStreamUrl.isNullOrBlank()) {
-                AudioCacheManager.prefetchTrackWith25MinCap(appContext, currentTrack, currentStreamUrl)
+                val startMs = pendingResumeSeekMs.takeIf { it > 0L } ?: _ui.value.positionMs
+                AudioCacheManager.prefetchSlidingWindow(
+                    context = appContext,
+                    track = currentTrack,
+                    streamUrl = currentStreamUrl,
+                    startPositionMs = startMs,
+                    windowSeconds = activeWindowSeconds()
+                )
             }
 
             if (refreshRelated && currentTrack.youtubeUrl.isNotBlank() && YouTubeRepository.isOnline(appContext)) {
@@ -495,11 +608,14 @@ object PlaybackCoordinator {
      * so background transitions happen gaplessly without waiting for CPU wakeup at STATE_ENDED.
      */
     private suspend fun stageNextCandidateIntoPlayer() {
-        val next = pickNextTrackCandidate()
+        val decision = resolveNextCandidate()
+        val next = decision?.first
+        val clearsPlaylist = decision?.second == true
         val player = activePlayer ?: return
         if (next == null || _ui.value.isLoop) {
             clearStagedAfterCurrent(player)
             stagedNextTrack = null
+            stagedNextClearsPlaylist = false
             return
         }
 
@@ -510,6 +626,7 @@ object PlaybackCoordinator {
         if (localUri != null) {
             val ready = next.copy(localUri = localUri, isCached = true)
             stagedNextTrack = ready
+            stagedNextClearsPlaylist = clearsPlaylist
             setPlayerUpcomingItem(player, buildMediaItem(ready, Uri.parse(localUri), useCustomCacheKey = false))
             return
         }
@@ -525,11 +642,18 @@ object PlaybackCoordinator {
                     thumbnailUrl = res.thumbnailUrl,
                     isCached = true
                 )
-                AudioCacheManager.prefetchTrackWith25MinCap(appContext, rich, res.streamUrl)
+                AudioCacheManager.prefetchSlidingWindow(
+                    context = appContext,
+                    track = rich,
+                    streamUrl = res.streamUrl,
+                    startPositionMs = 0L,
+                    windowSeconds = activeWindowSeconds()
+                )
                 // Re-check player is still on the same track before staging
                 val bound = activePlayer ?: return@onSuccess
                 if (bound.currentMediaItem?.mediaId == _ui.value.currentTrack?.id) {
                     stagedNextTrack = rich
+                    stagedNextClearsPlaylist = clearsPlaylist
                     setPlayerUpcomingItem(bound, buildMediaItem(rich, Uri.parse(res.streamUrl), useCustomCacheKey = true))
                 }
             }
@@ -565,7 +689,14 @@ object PlaybackCoordinator {
     ) {
         val player = activePlayer
         if (player == null) {
-            ensureServiceConnected()
+            val prevTrack = _ui.value.currentTrack
+        val prevPosMs = activePlayer?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
+        if (prevTrack != null && prevTrack.id != track.id && prevPosMs in 1_000L..20_000L) {
+            recordMetricEvent(prevTrack, ListeningDatabase.EVENT_SKIP_EARLY)
+        }
+        recordMetricEvent(track, ListeningDatabase.EVENT_PLAY_START)
+
+        ensureServiceConnected()
             engineScope.launch {
                 repeat(20) {
                     delay(100L)
@@ -615,41 +746,66 @@ object PlaybackCoordinator {
         return builder.build()
     }
 
-    private fun pickNextTrackCandidate(): Track? {
+    private fun pickNextTrackCandidate(): Track? = resolveNextCandidate()?.first
+
+    /**
+     * Returns Pair(nextTrack, shouldClearActivePlaylist).
+     * Precedence:
+     * 1. Upcoming tracks in manual Queue (`queueIndex + 1 .. queue.lastIndex`)
+     * 2. Active Playlist (including Downloads folder) — loops within itself unless Spillover is enabled at the last track
+     * 3. Offline fallback to Downloads
+     * 4. Similar Radio (`autoNextSimilar`)
+     */
+    private fun resolveNextCandidate(): Pair<Track, Boolean>? {
         val state = _ui.value
+        val curId = state.currentTrack?.id
+
+        // 1. Drain remaining manual Queue items first
+        if (state.queue.isNotEmpty()) {
+            val upcoming = state.queue.indices.filter { it > state.queueIndex }
+            if (upcoming.isNotEmpty()) {
+                val pickIdx = if (state.orderMode == OrderMode.RANDOM) upcoming.random() else upcoming.first()
+                return state.queue[pickIdx] to false
+            }
+        }
+
+        // 2. Active Playlist (custom playlist or Downloads folder)
         val activePlaylist = state.activePlaylistId?.let { id ->
             state.playlists.firstOrNull { it.id == id }
         }
         if (activePlaylist != null && activePlaylist.tracks.isNotEmpty()) {
-            val idx = activePlaylist.tracks.indexOfFirst { it.id == state.currentTrack?.id }
-            return if (state.orderMode == OrderMode.RANDOM) {
-                activePlaylist.tracks.randomOrNull()
-            } else {
-                activePlaylist.tracks.getOrNull((idx + 1).coerceAtLeast(0))
-                    ?: activePlaylist.tracks.firstOrNull()
+            val idx = activePlaylist.tracks.indexOfFirst { it.id == curId }
+            if (state.orderMode == OrderMode.RANDOM) {
+                val pool = activePlaylist.tracks.filter { it.id != curId }.ifEmpty { activePlaylist.tracks }
+                return pool.random() to false
             }
+            val nextInList = if (idx >= 0) activePlaylist.tracks.getOrNull(idx + 1) else activePlaylist.tracks.firstOrNull()
+            if (nextInList != null) {
+                return nextInList to false
+            }
+            // Reached end of playlist: spillover to Similar Radio if enabled & online (except Downloads)
+            if (state.playlistSpilloverToSimilar &&
+                !activePlaylist.isDownloadsFolder &&
+                state.autoNextSimilar &&
+                state.similarTracks.isNotEmpty() &&
+                YouTubeRepository.isOnline(appContext)
+            ) {
+                return state.similarTracks.first() to true
+            }
+            return activePlaylist.tracks.first() to false
         }
 
-        if (state.queue.isNotEmpty()) {
-            val nextIdx = if (state.orderMode == OrderMode.RANDOM && state.queue.size > 1) {
-                state.queue.indices.filter { it != state.queueIndex }.random()
-            } else {
-                state.queueIndex + 1
-            }
-            if (nextIdx in state.queue.indices) {
-                return state.queue[nextIdx]
-            }
-        }
-
+        // 3. Offline safety fallback to Downloads
         if (!YouTubeRepository.isOnline(appContext) && state.downloadedTracks.isNotEmpty()) {
-            val curId = state.currentTrack?.id
-            return state.downloadedTracks.firstOrNull { it.id != curId } ?: state.downloadedTracks.firstOrNull()
+            val off = state.downloadedTracks.firstOrNull { it.id != curId } ?: state.downloadedTracks.first()
+            return off to false
         }
 
+        // 4. Normal Similar Radio
         if (state.autoNextSimilar && state.similarTracks.isNotEmpty()) {
-            val playedIds = state.queue.map { it.id }.toSet()
-            return state.similarTracks.firstOrNull { it.id !in playedIds }
-                ?: state.similarTracks.firstOrNull()
+            val pool = state.similarTracks.filter { it.id != curId }.ifEmpty { state.similarTracks }
+            val pick = if (state.orderMode == OrderMode.RANDOM) pool.random() else pool.first()
+            return pick to true
         }
         return null
     }
@@ -661,9 +817,14 @@ object PlaybackCoordinator {
             activePlayer?.play()
             return
         }
-        val next = pickNextTrackCandidate()
-        if (next != null) {
-            playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
+        state.currentTrack?.let { recordMetricEvent(it, ListeningDatabase.EVENT_COMPLETE) }
+        val decision = resolveNextCandidate()
+        if (decision != null) {
+            playTrack(
+                track = decision.first,
+                addToQueueIfMissing = false,
+                clearPlaylistIfOutside = decision.second
+            )
         }
     }
 
@@ -700,9 +861,13 @@ object PlaybackCoordinator {
             player.seekToNextMediaItem()
             return
         }
-        val next = pickNextTrackCandidate()
-        if (next != null) {
-            playTrack(next, addToQueueIfMissing = true, clearPlaylistIfOutside = false)
+        val decision = resolveNextCandidate()
+        if (decision != null) {
+            playTrack(
+                track = decision.first,
+                addToQueueIfMissing = false,
+                clearPlaylistIfOutside = decision.second
+            )
         } else {
             showToast("End of queue")
         }
@@ -715,6 +880,16 @@ object PlaybackCoordinator {
             return
         }
         val state = _ui.value
+        val activePlaylist = state.activePlaylistId?.let { id ->
+            state.playlists.firstOrNull { it.id == id }
+        }
+        if (activePlaylist != null && activePlaylist.tracks.isNotEmpty()) {
+            val idx = activePlaylist.tracks.indexOfFirst { it.id == state.currentTrack?.id }
+            if (idx > 0) {
+                playTrack(activePlaylist.tracks[idx - 1], addToQueueIfMissing = false, clearPlaylistIfOutside = false)
+                return
+            }
+        }
         val prevIdx = state.queueIndex - 1
         if (prevIdx in state.queue.indices) {
             playTrack(state.queue[prevIdx], addToQueueIfMissing = false, clearPlaylistIfOutside = false)
@@ -727,6 +902,10 @@ object PlaybackCoordinator {
         val target = ms.coerceAtLeast(0L)
         activePlayer?.seekTo(target)
         _ui.update { it.copy(positionMs = target) }
+        _ui.value.currentTrack?.let { curTrack ->
+            val dur = activePlayer?.duration?.coerceAtLeast(0L) ?: _ui.value.durationMs
+            ensureSlidingWindowAhead(curTrack, target, dur)
+        }
         flushStateSync(synchronous = false)
     }
 
@@ -785,6 +964,13 @@ object PlaybackCoordinator {
         _ui.update { it.copy(autoNextSimilar = next) }
         refreshStagedUpcomingInBackground()
         showToast(if (next) "Auto-Next Similar: ON" else "Auto-Next Similar: OFF")
+    }
+
+    fun setPlaylistSpillover(spillover: Boolean) {
+        store.savePlaylistLoopSpillover(spillover)
+        _ui.update { it.copy(playlistSpilloverToSimilar = spillover) }
+        refreshStagedUpcomingInBackground()
+        showToast(if (spillover) "After Playlist → Similar Radio" else "Playlist loops inside itself")
     }
 
     fun toggleTheme() {
@@ -849,7 +1035,7 @@ object PlaybackCoordinator {
         if (clean.isBlank()) return
         _ui.update { state ->
             val next = state.playlists + Playlist(id = UUID.randomUUID().toString(), name = clean)
-            store.savePlaylists(next)
+            saveCustomPlaylistsOnly(next)
             state.copy(playlists = next)
         }
         showToast("Playlist \"$clean\" created")
@@ -862,26 +1048,32 @@ object PlaybackCoordinator {
     }
 
     fun addTrackToPlaylist(track: Track, playlistId: String) {
+        if (playlistId == DOWNLOADS_PLAYLIST_ID) {
+            showToast("Use Download (↓) to save tracks into Downloads")
+            return
+        }
         _ui.update { state ->
             val updated = state.playlists.map { pl ->
-                if (pl.id == playlistId && pl.tracks.none { it.id == track.id }) {
+                if (pl.id == playlistId && !pl.isDownloadsFolder && pl.tracks.none { it.id == track.id }) {
                     pl.copy(tracks = pl.tracks + track)
                 } else pl
             }
-            store.savePlaylists(updated)
+            saveCustomPlaylistsOnly(updated)
             state.copy(playlists = updated, trackForPlaylistPicker = null)
         }
+        recordMetricEvent(track, ListeningDatabase.EVENT_PLAYLIST_ADD)
         showToast("Added to playlist")
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        if (playlistId == DOWNLOADS_PLAYLIST_ID) return
         _ui.update { state ->
             val updated = state.playlists.map { pl ->
-                if (pl.id == playlistId) {
+                if (pl.id == playlistId && !pl.isDownloadsFolder) {
                     pl.copy(tracks = pl.tracks.filter { it.id != trackId })
                 } else pl
             }
-            store.savePlaylists(updated)
+            saveCustomPlaylistsOnly(updated)
             state.copy(playlists = updated)
         }
         refreshStagedUpcomingInBackground()
@@ -889,9 +1081,13 @@ object PlaybackCoordinator {
     }
 
     fun deletePlaylist(playlistId: String) {
+        if (playlistId == DOWNLOADS_PLAYLIST_ID) {
+            showToast("Downloads folder cannot be deleted")
+            return
+        }
         _ui.update { state ->
-            val next = state.playlists.filter { it.id != playlistId }
-            store.savePlaylists(next)
+            val next = state.playlists.filter { it.id != playlistId || it.isDownloadsFolder }
+            saveCustomPlaylistsOnly(next)
             state.copy(
                 playlists = next,
                 activePlaylistId = if (state.activePlaylistId == playlistId) null else state.activePlaylistId,
@@ -906,15 +1102,12 @@ object PlaybackCoordinator {
     fun startPlaylist(playlist: Playlist, startIndex: Int = 0) {
         val first = playlist.tracks.getOrNull(startIndex) ?: playlist.tracks.firstOrNull()
         if (first == null) {
-            showToast("Playlist is empty")
+            showToast("${playlist.name} is empty")
             return
         }
         _ui.update {
             it.copy(
-                activePlaylistId = playlist.id,
-                queue = playlist.tracks,
-                queueIndex = playlist.tracks.indexOfFirst { t -> t.id == first.id },
-                activeFeedTab = FeedTab.QUEUE
+                activePlaylistId = playlist.id
             )
         }
         flushStateSync(synchronous = false)
@@ -926,6 +1119,18 @@ object PlaybackCoordinator {
         flushStateSync(synchronous = false)
         refreshStagedUpcomingInBackground()
         showToast("Radio: Similar Auto-Next")
+    }
+
+    fun jumpToDownloadsPlaylist() {
+        _ui.update {
+            it.copy(
+                activeFeedTab = FeedTab.PLAYLISTS,
+                expandedPlaylistId = DOWNLOADS_PLAYLIST_ID,
+                isSearchOpen = false,
+                isAiOpen = false,
+                isSettingsOpen = false
+            )
+        }
     }
 
     fun cancelDownload(trackId: String) {
@@ -979,13 +1184,16 @@ object PlaybackCoordinator {
                     _ui.update { state ->
                         val nextDownloads = listOf(savedTrack) + state.downloadedTracks.filter { it.id != savedTrack.id }
                         store.saveDownloadedTracks(nextDownloads)
+                        val customOnly = state.playlists.filter { !it.isDownloadsFolder && it.id != DOWNLOADS_PLAYLIST_ID }
                         state.copy(
                             downloadedTracks = nextDownloads,
+                            playlists = withDownloadsPlaylist(customOnly, nextDownloads),
                             downloadingIds = state.downloadingIds - target.id,
                             currentTrack = if (state.currentTrack?.id == savedTrack.id) savedTrack else state.currentTrack,
                             queue = state.queue.map { if (it.id == savedTrack.id) savedTrack else it }
                         )
                     }
+                    recordMetricEvent(savedTrack, ListeningDatabase.EVENT_DOWNLOAD)
                     flushStateSync(synchronous = false)
                     showToast("Downloaded to ${result.displayPath}")
                 }.onFailure { err ->
@@ -1013,8 +1221,10 @@ object PlaybackCoordinator {
             _ui.update { state ->
                 val next = state.downloadedTracks.filter { it.id !in trackIds }
                 store.saveDownloadedTracks(next)
+                val customOnly = state.playlists.filter { !it.isDownloadsFolder && it.id != DOWNLOADS_PLAYLIST_ID }
                 state.copy(
                     downloadedTracks = next,
+                    playlists = withDownloadsPlaylist(customOnly, next),
                     currentTrack = state.currentTrack?.let { cur ->
                         if (cur.id in trackIds) cur.copy(localUri = null, fileSizeBytes = 0L) else cur
                     },
@@ -1050,10 +1260,49 @@ object PlaybackCoordinator {
         }
     }
 
-    fun openSearch(open: Boolean) { _ui.update { it.copy(isSearchOpen = open, isAiOpen = false, isDownloadsOpen = false) } }
-    fun openAi(open: Boolean) { _ui.update { it.copy(isAiOpen = open, isSearchOpen = false, isDownloadsOpen = false) } }
-    fun openDownloads(open: Boolean) {
-        _ui.update { it.copy(isDownloadsOpen = open, isSearchOpen = false, isAiOpen = false) }
+    fun openSearch(open: Boolean) { _ui.update { it.copy(isSearchOpen = open, isAiOpen = false, isSettingsOpen = false) } }
+    fun openAi(open: Boolean) { _ui.update { it.copy(isAiOpen = open, isSearchOpen = false, isSettingsOpen = false) } }
+    fun openSettings(open: Boolean) {
+        _ui.update { it.copy(isSettingsOpen = open, isSearchOpen = false, isAiOpen = false) }
+        if (open && initialized) {
+            engineScope.launch(Dispatchers.IO) {
+                val summary = runCatching { listeningDb.getSummary() }.getOrDefault(_ui.value.metricsSummary)
+                _ui.update { it.copy(metricsSummary = summary) }
+            }
+        }
+    }
+
+    fun setAnalyticsEnabled(enabled: Boolean) {
+        store.saveAnalyticsEnabled(enabled)
+        _ui.update { it.copy(analyticsEnabled = enabled) }
+        showToast(if (enabled) "Metrics collection ON" else "Metrics collection OFF")
+    }
+
+    fun setPrefetchMinutes(minutes: Int) {
+        store.savePrefetchMinutes(minutes)
+        _ui.update { it.copy(prefetchMinutes = minutes) }
+        showToast(if (minutes <= 0) "Prefetch: Full track" else "Prefetch window: ${minutes}m")
+    }
+
+    fun setDoubleTapSeekSec(sec: Int) {
+        store.saveDoubleTapSeekSec(sec)
+        _ui.update { it.copy(doubleTapSeekSec = sec) }
+        showToast(if (sec <= 0) "Poster double-tap OFF" else "Double-tap skip: ±${sec}s")
+    }
+
+    fun setProfileId(profileId: String) {
+        val clean = profileId.trim().ifBlank { "local-user" }
+        store.saveProfileId(clean)
+        _ui.update { it.copy(profileId = clean) }
+        showToast("Profile updated: $clean")
+    }
+
+    fun resetMetricsDb() {
+        engineScope.launch(Dispatchers.IO) {
+            runCatching { listeningDb.clearAll() }
+            _ui.update { it.copy(metricsSummary = com.audiooo.phone.model.MetricsSummary()) }
+            showToast("Listening DB cleared")
+        }
     }
     fun selectTrackForAction(track: Track?) { _ui.update { it.copy(selectedTrackForAction = track) } }
     fun openPlaylistPickerFor(track: Track?) { _ui.update { it.copy(trackForPlaylistPicker = track) } }
