@@ -15,6 +15,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.audiooo.phone.data.CloudAnalyticsSync
 import com.audiooo.phone.data.ListeningDatabase
 import com.audiooo.phone.data.LocalLibraryStore
 import com.audiooo.phone.data.YouTubeRepository
@@ -23,6 +24,7 @@ import com.audiooo.phone.model.ChatMessage
 import com.audiooo.phone.model.DOWNLOADS_PLAYLIST_ID
 import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
+import com.audiooo.phone.model.PlaybackSourceMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import com.audiooo.phone.ui.PlayerUiState
@@ -62,6 +64,7 @@ object PlaybackCoordinator {
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
     private var windowPrefetchJob: Job? = null
+    private var cloudSyncJob: Job? = null
     private var tickerJob: Job? = null
     private val downloadJobs = ConcurrentHashMap<String, Job>()
     private var stagedNextTrack: Track? = null
@@ -103,6 +106,12 @@ object PlaybackCoordinator {
             val initialMetrics = runCatching { listeningDb.getSummary() }.getOrDefault(
                 com.audiooo.phone.model.MetricsSummary()
             )
+            val initialPending = runCatching { listeningDb.getPendingSyncCount() }.getOrDefault(0L)
+            val initialMode = if (savedQueue.activePlaylistId != null) {
+                PlaybackSourceMode.PLAYLIST
+            } else {
+                PlaybackSourceMode.RADIO
+            }
 
             _ui.value = PlayerUiState(
                 themeMode = store.loadTheme(),
@@ -115,6 +124,7 @@ object PlaybackCoordinator {
                 isLoop = savedQueue.isLoop,
                 queue = restoredQueue,
                 queueIndex = restoredIdx,
+                playbackSourceMode = initialMode,
                 activePlaylistId = savedQueue.activePlaylistId,
                 positionMs = savedQueue.positionMs,
                 durationMs = (restoredCurrent?.durationSec ?: 0L) * 1000L,
@@ -127,12 +137,18 @@ object PlaybackCoordinator {
                 prefetchMinutes = store.loadPrefetchMinutes(),
                 doubleTapSeekSec = store.loadDoubleTapSeekSec(),
                 profileId = store.loadProfileId(),
+                analyticsEndpointUrl = store.loadAnalyticsEndpoint(),
+                analyticsSyncKey = store.loadAnalyticsSyncKey(),
+                pendingSyncEvents = initialPending,
                 metricsSummary = initialMetrics,
                 ephemeralCacheBytes = AudioCacheManager.getEphemeralCacheBytes(appContext)
             )
 
             if (savedResults.isEmpty()) {
                 loadInitialFeed()
+            }
+            if (initialPending > 0L) {
+                syncAnalyticsNow(showFeedback = false)
             }
             startProgressTicker()
             initialized = true
@@ -180,6 +196,7 @@ object PlaybackCoordinator {
                 state.copy(
                     currentTrack = matched,
                     queueIndex = if (existingIdx >= 0) existingIdx else state.queueIndex,
+                    playbackSourceMode = if (clearPlaylist) PlaybackSourceMode.RADIO else state.playbackSourceMode,
                     activePlaylistId = if (clearPlaylist) null else state.activePlaylistId,
                     positionMs = 0L,
                     durationMs = activePlayer?.duration?.coerceAtLeast(0L) ?: (matched.durationSec * 1000L),
@@ -300,7 +317,62 @@ object PlaybackCoordinator {
                     listenDeltaSec = listenDeltaSec
                 )
                 val summary = listeningDb.getSummary()
-                _ui.update { it.copy(metricsSummary = summary) }
+                val pending = listeningDb.getPendingSyncCount()
+                _ui.update { it.copy(metricsSummary = summary, pendingSyncEvents = pending) }
+            }
+            if (eventType != ListeningDatabase.EVENT_PLAY_START) {
+                syncAnalyticsNow(showFeedback = false)
+            }
+        }
+    }
+
+    fun syncAnalyticsNow(showFeedback: Boolean = false) {
+        if (!initialized) return
+        val state = _ui.value
+        val url = state.analyticsEndpointUrl.trim()
+        if (url.isBlank() || !YouTubeRepository.isOnline(appContext)) {
+            if (showFeedback) {
+                showToast(if (url.isBlank()) "Enter Vercel Analytics URL first" else "Offline — will sync when online")
+            }
+            return
+        }
+        if (cloudSyncJob?.isActive == true && !showFeedback) return
+
+        cloudSyncJob?.cancel()
+        cloudSyncJob = engineScope.launch(Dispatchers.IO) {
+            val unsynced = listeningDb.getUnsyncedEvents(limit = 150)
+            val allMetrics = listeningDb.getAllSongMetrics()
+            if (unsynced.isEmpty() && allMetrics.isEmpty() && !showFeedback) return@launch
+
+            CloudAnalyticsSync.pushBatch(
+                baseUrl = url,
+                syncKey = state.analyticsSyncKey,
+                profileId = state.profileId,
+                appVersion = "1.6.0",
+                downloadsCount = state.downloadedTracks.size,
+                playlists = state.playlists,
+                events = unsynced,
+                metrics = allMetrics
+            ).onSuccess { res ->
+                if (unsynced.isNotEmpty()) {
+                    listeningDb.markEventsSynced(unsynced.map { it.rowId })
+                }
+                val pending = listeningDb.getPendingSyncCount()
+                _ui.update {
+                    it.copy(
+                        pendingSyncEvents = pending,
+                        lastSyncedStatus = "Synced ${res.syncedEventCount} events (${res.syncedMetricCount} tracks)"
+                    )
+                }
+                if (showFeedback) {
+                    showToast("Synced ${res.syncedEventCount} events to Vercel")
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Sync failed"
+                _ui.update { it.copy(lastSyncedStatus = "Sync error: $msg") }
+                if (showFeedback) {
+                    showToast("Sync error: $msg")
+                }
             }
         }
     }
@@ -432,10 +504,11 @@ object PlaybackCoordinator {
 
     fun playTrack(
         track: Track,
-        addToQueueIfMissing: Boolean = true,
+        addToQueueIfMissing: Boolean = false,
         clearPlaylistIfOutside: Boolean = true,
         forceOnlineRefresh: Boolean = false,
-        resumeFromMs: Long = 0L
+        resumeFromMs: Long = 0L,
+        overrideSourceMode: PlaybackSourceMode? = null
     ) {
         val prevTrack = _ui.value.currentTrack
         val prevPosMs = activePlayer?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
@@ -467,12 +540,23 @@ object PlaybackCoordinator {
                         }
                         else -> state.queue
                     }
-                    val idx = newQueue.indexOfFirst { it.id == track.id }
+                    val nextMode = overrideSourceMode ?: when {
+                        nextPlId != null -> PlaybackSourceMode.PLAYLIST
+                        state.playbackSourceMode == PlaybackSourceMode.QUEUE && existingIdx >= 0 -> PlaybackSourceMode.QUEUE
+                        else -> PlaybackSourceMode.RADIO
+                    }
+                    val idx = if (nextMode == PlaybackSourceMode.RADIO && !addToQueueIfMissing) {
+                        // Keep queueIndex at end when transitioning from completed Queue to Similar Radio
+                        state.queue.lastIndex.coerceAtLeast(-1)
+                    } else {
+                        newQueue.indexOfFirst { it.id == track.id }
+                    }
 
                     state.copy(
                         currentTrack = track.copy(localUri = resolvedLocalUri ?: track.localUri),
                         isBuffering = resolvedLocalUri == null,
-                        activePlaylistId = nextPlId,
+                        playbackSourceMode = nextMode,
+                        activePlaylistId = if (nextMode == PlaybackSourceMode.RADIO) null else nextPlId,
                         queue = newQueue,
                         queueIndex = idx,
                         positionMs = resumeFromMs
@@ -689,14 +773,7 @@ object PlaybackCoordinator {
     ) {
         val player = activePlayer
         if (player == null) {
-            val prevTrack = _ui.value.currentTrack
-        val prevPosMs = activePlayer?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
-        if (prevTrack != null && prevTrack.id != track.id && prevPosMs in 1_000L..20_000L) {
-            recordMetricEvent(prevTrack, ListeningDatabase.EVENT_SKIP_EARLY)
-        }
-        recordMetricEvent(track, ListeningDatabase.EVENT_PLAY_START)
-
-        ensureServiceConnected()
+            ensureServiceConnected()
             engineScope.launch {
                 repeat(20) {
                     delay(100L)
@@ -749,30 +826,22 @@ object PlaybackCoordinator {
     private fun pickNextTrackCandidate(): Track? = resolveNextCandidate()?.first
 
     /**
-     * Returns Pair(nextTrack, shouldClearActivePlaylist).
-     * Precedence:
-     * 1. Upcoming tracks in manual Queue (`queueIndex + 1 .. queue.lastIndex`)
-     * 2. Active Playlist (including Downloads folder) — loops within itself unless Spillover is enabled at the last track
-     * 3. Offline fallback to Downloads
-     * 4. Similar Radio (`autoNextSimilar`)
+     * Returns Pair(nextTrack, shouldReturnToRadio).
+     * Exact user playback rule:
+     * - If playing from Playlist (Play All / Playlist tap): strictly follows that Playlist!
+     * - If playing from Queue (or Queue has up-next items in Radio mode): plays remaining Queue, then transitions cleanly to Similar Radio!
+     * - Offline safety: falls back to Downloads when network unavailable.
+     * - Radio: follows Similar tracks (`autoNextSimilar`).
      */
     private fun resolveNextCandidate(): Pair<Track, Boolean>? {
         val state = _ui.value
         val curId = state.currentTrack?.id
 
-        // 1. Drain remaining manual Queue items first
-        if (state.queue.isNotEmpty()) {
-            val upcoming = state.queue.indices.filter { it > state.queueIndex }
-            if (upcoming.isNotEmpty()) {
-                val pickIdx = if (state.orderMode == OrderMode.RANDOM) upcoming.random() else upcoming.first()
-                return state.queue[pickIdx] to false
-            }
-        }
+        // 1. Explicit Playlist mode: always auto-play from active Playlist (ignoring unrelated Queue items)
+        val activePlaylist = if (state.playbackSourceMode == PlaybackSourceMode.PLAYLIST) {
+            state.activePlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+        } else null
 
-        // 2. Active Playlist (custom playlist or Downloads folder)
-        val activePlaylist = state.activePlaylistId?.let { id ->
-            state.playlists.firstOrNull { it.id == id }
-        }
         if (activePlaylist != null && activePlaylist.tracks.isNotEmpty()) {
             val idx = activePlaylist.tracks.indexOfFirst { it.id == curId }
             if (state.orderMode == OrderMode.RANDOM) {
@@ -783,7 +852,7 @@ object PlaybackCoordinator {
             if (nextInList != null) {
                 return nextInList to false
             }
-            // Reached end of playlist: spillover to Similar Radio if enabled & online (except Downloads)
+            // End of playlist: optional spillover to Similar Radio (except offline-pinned Downloads)
             if (state.playlistSpilloverToSimilar &&
                 !activePlaylist.isDownloadsFolder &&
                 state.autoNextSimilar &&
@@ -795,13 +864,22 @@ object PlaybackCoordinator {
             return activePlaylist.tracks.first() to false
         }
 
-        // 3. Offline safety fallback to Downloads
+        // 2. Queue mode (or upcoming Queue items in Radio mode): play through Queue, then fall through to Similar
+        if (state.queue.isNotEmpty()) {
+            val upcoming = state.queue.indices.filter { it > state.queueIndex }
+            if (upcoming.isNotEmpty()) {
+                val pickIdx = if (state.orderMode == OrderMode.RANDOM) upcoming.random() else upcoming.first()
+                return state.queue[pickIdx] to false
+            }
+        }
+
+        // 3. Offline fallback to Downloads
         if (!YouTubeRepository.isOnline(appContext) && state.downloadedTracks.isNotEmpty()) {
             val off = state.downloadedTracks.firstOrNull { it.id != curId } ?: state.downloadedTracks.first()
             return off to false
         }
 
-        // 4. Normal Similar Radio
+        // 4. Queue finished (or Radio mode): continue with Similar Radio!
         if (state.autoNextSimilar && state.similarTracks.isNotEmpty()) {
             val pool = state.similarTracks.filter { it.id != curId }.ifEmpty { state.similarTracks }
             val pick = if (state.orderMode == OrderMode.RANDOM) pool.random() else pool.first()
@@ -823,7 +901,8 @@ object PlaybackCoordinator {
             playTrack(
                 track = decision.first,
                 addToQueueIfMissing = false,
-                clearPlaylistIfOutside = decision.second
+                clearPlaylistIfOutside = decision.second,
+                overrideSourceMode = if (decision.second) PlaybackSourceMode.RADIO else null
             )
         }
     }
@@ -866,7 +945,8 @@ object PlaybackCoordinator {
             playTrack(
                 track = decision.first,
                 addToQueueIfMissing = false,
-                clearPlaylistIfOutside = decision.second
+                clearPlaylistIfOutside = decision.second,
+                overrideSourceMode = if (decision.second) PlaybackSourceMode.RADIO else null
             )
         } else {
             showToast("End of queue")
@@ -1107,6 +1187,7 @@ object PlaybackCoordinator {
         }
         _ui.update {
             it.copy(
+                playbackSourceMode = PlaybackSourceMode.PLAYLIST,
                 activePlaylistId = playlist.id
             )
         }
@@ -1114,8 +1195,31 @@ object PlaybackCoordinator {
         playTrack(first, addToQueueIfMissing = false, clearPlaylistIfOutside = false)
     }
 
+    fun playFromQueue(index: Int) {
+        val target = _ui.value.queue.getOrNull(index) ?: return
+        _ui.update {
+            it.copy(
+                playbackSourceMode = PlaybackSourceMode.QUEUE,
+                activePlaylistId = null,
+                queueIndex = index
+            )
+        }
+        flushStateSync(synchronous = false)
+        playTrack(
+            track = target,
+            addToQueueIfMissing = false,
+            clearPlaylistIfOutside = true,
+            overrideSourceMode = PlaybackSourceMode.QUEUE
+        )
+    }
+
     fun switchToRadioMode() {
-        _ui.update { it.copy(activePlaylistId = null) }
+        _ui.update {
+            it.copy(
+                playbackSourceMode = PlaybackSourceMode.RADIO,
+                activePlaylistId = null
+            )
+        }
         flushStateSync(synchronous = false)
         refreshStagedUpcomingInBackground()
         showToast("Radio: Similar Auto-Next")
@@ -1297,10 +1401,30 @@ object PlaybackCoordinator {
         showToast("Profile updated: $clean")
     }
 
+    fun setAnalyticsEndpoint(url: String) {
+        val clean = url.trim().trimEnd('/')
+        store.saveAnalyticsEndpoint(clean)
+        _ui.update { it.copy(analyticsEndpointUrl = clean) }
+        showToast("Analytics URL saved")
+    }
+
+    fun setAnalyticsSyncKey(key: String) {
+        val clean = key.trim()
+        store.saveAnalyticsSyncKey(clean)
+        _ui.update { it.copy(analyticsSyncKey = clean) }
+        showToast("Sync Key saved")
+    }
+
     fun resetMetricsDb() {
         engineScope.launch(Dispatchers.IO) {
             runCatching { listeningDb.clearAll() }
-            _ui.update { it.copy(metricsSummary = com.audiooo.phone.model.MetricsSummary()) }
+            _ui.update {
+                it.copy(
+                    metricsSummary = com.audiooo.phone.model.MetricsSummary(),
+                    pendingSyncEvents = 0L,
+                    lastSyncedStatus = null
+                )
+            }
             showToast("Listening DB cleared")
         }
     }

@@ -9,6 +9,20 @@ import com.audiooo.phone.model.Track
 import com.audiooo.phone.model.TrackMetric
 import java.util.Calendar
 
+data class UnsyncedListeningEvent(
+    val rowId: Long,
+    val profileId: String,
+    val trackId: String,
+    val title: String,
+    val artist: String,
+    val eventType: String,
+    val positionSec: Long,
+    val durationSec: Long,
+    val speed: Float,
+    val hourOfDay: Int,
+    val createdAtMs: Long
+)
+
 /**
  * Local SQLite telemetry store (`audiooo_metrics.db`) capturing implicit listening signals
  * (`play_start`, `listen_tick`, `complete`, `skip_early`, `download`, `playlist_add`)
@@ -216,6 +230,95 @@ class ListeningDatabase(context: Context) :
     }
 
     @Synchronized
+    fun getUnsyncedEvents(limit: Int = 100): List<UnsyncedListeningEvent> {
+        val list = mutableListOf<UnsyncedListeningEvent>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, profile_id, track_id, title, artist, event_type, position_sec,
+                   duration_sec, speed, hour_of_day, created_at_ms
+            FROM listening_events
+            WHERE synced = 0
+            ORDER BY created_at_ms ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    UnsyncedListeningEvent(
+                        rowId = c.getLong(0),
+                        profileId = c.getString(1),
+                        trackId = c.getString(2),
+                        title = c.getString(3),
+                        artist = c.getString(4),
+                        eventType = c.getString(5),
+                        positionSec = c.getLong(6),
+                        durationSec = c.getLong(7),
+                        speed = c.getFloat(8),
+                        hourOfDay = c.getInt(9),
+                        createdAtMs = c.getLong(10)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun markEventsSynced(rowIds: List<Long>) {
+        if (rowIds.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val placeholders = rowIds.joinToString(",") { "?" }
+            val args = rowIds.map { it.toString() }.toTypedArray()
+            db.execSQL("UPDATE listening_events SET synced = 1 WHERE id IN ($placeholders)", args)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun getAllSongMetrics(limit: Int = 500): List<TrackMetric> {
+        val list = mutableListOf<TrackMetric>()
+        readableDatabase.rawQuery(
+            """
+            SELECT track_id, title, artist, play_count, complete_count, skip_count,
+                   total_listen_sec, affinity_score, last_listened_ms
+            FROM song_metrics
+            ORDER BY last_listened_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    TrackMetric(
+                        trackId = c.getString(0),
+                        title = c.getString(1),
+                        artist = c.getString(2),
+                        playCount = c.getInt(3),
+                        completeCount = c.getInt(4),
+                        skipCount = c.getInt(5),
+                        totalListenSec = c.getLong(6),
+                        affinityScore = c.getDouble(7),
+                        lastListenedMs = c.getLong(8)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun getPendingSyncCount(): Long {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM listening_events WHERE synced = 0", null).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
+    @Synchronized
     fun clearAll() {
         val db = writableDatabase
         db.beginTransaction()
@@ -240,3 +343,4 @@ class ListeningDatabase(context: Context) :
         const val EVENT_PLAYLIST_ADD = "playlist_add"
     }
 }
+

@@ -7,6 +7,7 @@ import com.audiooo.phone.model.ChatMessage
 import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.MetricsSummary
 import com.audiooo.phone.model.OrderMode
+import com.audiooo.phone.model.PlaybackSourceMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import com.audiooo.phone.player.PlaybackCoordinator
@@ -26,6 +27,7 @@ data class PlayerUiState(
     val autoNextSimilar: Boolean = true,
     val playlistSpilloverToSimilar: Boolean = false,
     val activeFeedTab: FeedTab = FeedTab.SIMILAR,
+    val playbackSourceMode: PlaybackSourceMode = PlaybackSourceMode.RADIO,
     val activePlaylistId: String? = null,
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
@@ -45,6 +47,10 @@ data class PlayerUiState(
     val prefetchMinutes: Int = 25,
     val doubleTapSeekSec: Int = 10,
     val profileId: String = "local-user",
+    val analyticsEndpointUrl: String = "https://audioo-analytics.vercel.app",
+    val analyticsSyncKey: String = "audiooo-sync-2026",
+    val pendingSyncEvents: Long = 0L,
+    val lastSyncedStatus: String? = null,
     val metricsSummary: MetricsSummary = MetricsSummary(),
     val selectedTrackForAction: Track? = null,
     val trackForPlaylistPicker: Track? = null,
@@ -98,6 +104,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         PlaybackCoordinator.removeTrackFromPlaylist(playlistId, trackId)
     fun deletePlaylist(playlistId: String) = PlaybackCoordinator.deletePlaylist(playlistId)
     fun startPlaylist(playlist: Playlist, startIndex: Int = 0) = PlaybackCoordinator.startPlaylist(playlist, startIndex)
+    fun playFromQueue(index: Int) = PlaybackCoordinator.playFromQueue(index)
     fun switchToRadioMode() = PlaybackCoordinator.switchToRadioMode()
     fun jumpToDownloadsPlaylist() = PlaybackCoordinator.jumpToDownloadsPlaylist()
     fun downloadCurrentOrTrack(track: Track? = ui.value.currentTrack) = PlaybackCoordinator.downloadCurrentOrTrack(track)
@@ -113,6 +120,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun setPrefetchMinutes(minutes: Int) = PlaybackCoordinator.setPrefetchMinutes(minutes)
     fun setDoubleTapSeekSec(sec: Int) = PlaybackCoordinator.setDoubleTapSeekSec(sec)
     fun setProfileId(profileId: String) = PlaybackCoordinator.setProfileId(profileId)
+    fun setAnalyticsEndpoint(url: String) = PlaybackCoordinator.setAnalyticsEndpoint(url)
+    fun setAnalyticsSyncKey(key: String) = PlaybackCoordinator.setAnalyticsSyncKey(key)
+    fun syncAnalyticsNow() = PlaybackCoordinator.syncAnalyticsNow(showFeedback = true)
     fun resetMetricsDb() = PlaybackCoordinator.resetMetricsDb()
     fun selectTrackForAction(track: Track?) = PlaybackCoordinator.selectTrackForAction(track)
     fun openPlaylistPickerFor(track: Track?) = PlaybackCoordinator.openPlaylistPickerFor(track)

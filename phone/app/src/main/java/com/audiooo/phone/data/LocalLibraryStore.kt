@@ -79,6 +79,20 @@ class LocalLibraryStore(context: Context) {
 
     fun loadPlaylistLoopSpillover(): Boolean = prefs.getBoolean(KEY_PLAYLIST_SPILLOVER, false)
 
+    fun saveAnalyticsEndpoint(url: String) {
+        prefs.edit().putString(KEY_ANALYTICS_ENDPOINT, url.trim()).apply()
+    }
+
+    fun loadAnalyticsEndpoint(): String =
+        prefs.getString(KEY_ANALYTICS_ENDPOINT, DEFAULT_ANALYTICS_URL) ?: DEFAULT_ANALYTICS_URL
+
+    fun saveAnalyticsSyncKey(key: String) {
+        prefs.edit().putString(KEY_ANALYTICS_SYNC_KEY, key.trim()).apply()
+    }
+
+    fun loadAnalyticsSyncKey(): String =
+        prefs.getString(KEY_ANALYTICS_SYNC_KEY, DEFAULT_SYNC_KEY) ?: DEFAULT_SYNC_KEY
+
     fun saveQueueState(
         queue: List<Track>,
         queueIndex: Int,
@@ -230,5 +244,9 @@ class LocalLibraryStore(context: Context) {
         private const val KEY_DOUBLE_TAP_SEEK_SEC = "double_tap_seek_sec"
         private const val KEY_PROFILE_ID = "profile_id"
         private const val KEY_PLAYLIST_SPILLOVER = "playlist_spillover"
+        private const val KEY_ANALYTICS_ENDPOINT = "analytics_endpoint_url"
+        private const val KEY_ANALYTICS_SYNC_KEY = "analytics_sync_key"
+        private const val DEFAULT_ANALYTICS_URL = "https://audioo-analytics.vercel.app"
+        private const val DEFAULT_SYNC_KEY = "audiooo-sync-2026"
     }
 }

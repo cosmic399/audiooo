@@ -77,6 +77,7 @@ import com.audiooo.phone.model.AppThemeMode
 import com.audiooo.phone.model.DOWNLOADS_PLAYLIST_ID
 import com.audiooo.phone.model.FeedTab
 import com.audiooo.phone.model.OrderMode
+import com.audiooo.phone.model.PlaybackSourceMode
 import com.audiooo.phone.model.Playlist
 import com.audiooo.phone.model.Track
 import kotlinx.coroutines.delay
@@ -112,12 +113,11 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
             }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Menu Bar with quick Downloads folder shortcut, Settings & Theme switcher
+            // Minimal Top Bar (Source Indicator, Theme switcher & Settings)
             MinimalTopBar(
                 state = state,
                 colors = colors,
                 onToggleMode = { viewModel.switchToRadioMode() },
-                onOpenDownloads = { viewModel.jumpToDownloadsPlaylist() },
                 onOpenSettings = { viewModel.openSettings(true) },
                 onToggleTheme = { viewModel.toggleTheme() }
             )
@@ -218,11 +218,7 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                                     isDownloaded = state.downloadedTracks.any { it.id == track.id },
                                     colors = colors,
                                     onClick = {
-                                        viewModel.playTrack(
-                                            track = track,
-                                            addToQueueIfMissing = false,
-                                            clearPlaylistIfOutside = false
-                                        )
+                                        viewModel.playFromQueue(index)
                                     },
                                     onMoveUp = { viewModel.moveQueueItem(index, -1) },
                                     onMoveDown = { viewModel.moveQueueItem(index, 1) },
@@ -279,6 +275,12 @@ fun AudioooScreen(viewModel: PlayerViewModel) {
                 onToggleAutoSimilar = { viewModel.toggleAutoSimilar() },
                 onToggleTheme = { viewModel.toggleTheme() },
                 onSaveProfileId = { viewModel.setProfileId(it) },
+                onSaveSyncConfig = { url, key ->
+                    viewModel.setAnalyticsEndpoint(url)
+                    viewModel.setAnalyticsSyncKey(key)
+                    viewModel.syncAnalyticsNow()
+                },
+                onSyncNow = { viewModel.syncAnalyticsNow() },
                 onResetMetrics = { viewModel.resetMetricsDb() },
                 onClose = { viewModel.openSettings(false) }
             )
@@ -478,14 +480,20 @@ private fun MinimalTopBar(
     state: PlayerUiState,
     colors: AudioooColors,
     onToggleMode: () -> Unit,
-    onOpenDownloads: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleTheme: () -> Unit
 ) {
-    val sourceLabel = state.activePlaylistId?.let { id ->
-        val pl = state.playlists.firstOrNull { it.id == id }
-        "PLAYLIST // ${pl?.name ?: "MIX"}"
-    } ?: "RADIO // SIMILAR"
+    val sourceLabel = when (state.playbackSourceMode) {
+        PlaybackSourceMode.PLAYLIST -> {
+            val pl = state.activePlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+            "PLAYLIST // ${pl?.name ?: "MIX"}"
+        }
+        PlaybackSourceMode.QUEUE -> {
+            val left = (state.queue.size - 1 - state.queueIndex).coerceAtLeast(0)
+            "QUEUE // $left UP NEXT"
+        }
+        PlaybackSourceMode.RADIO -> "RADIO // SIMILAR"
+    }
 
     Row(
         modifier = Modifier
@@ -511,30 +519,6 @@ private fun MinimalTopBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Shortcut directly to Downloads folder in Playlists
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(colors.surface)
-                    .border(
-                        1.dp,
-                        if (state.downloadedTracks.isNotEmpty() || state.downloadingIds.isNotEmpty())
-                            colors.neonGreen.copy(alpha = 0.6f)
-                        else colors.border,
-                        CircleShape
-                    )
-                    .clickable { onOpenDownloads() }
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                Text(
-                    text = "↓ ${state.downloadedTracks.size}",
-                    color = colors.neonGreen,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
@@ -870,17 +854,19 @@ private fun PlayerDeckSection(
                 colors = colors,
                 onClick = { viewModel.cycleSpeed() }
             )
-            val inPlaylistMode = state.activePlaylistId != null
+            val inPlaylistMode = state.playbackSourceMode == PlaybackSourceMode.PLAYLIST && state.activePlaylistId != null
+            val inQueueMode = state.playbackSourceMode == PlaybackSourceMode.QUEUE
             MinimalPill(
                 text = when {
                     inPlaylistMode && state.playlistSpilloverToSimilar -> "∞ List→Sim"
                     inPlaylistMode -> "∞ Playlist"
+                    inQueueMode -> "∞ Queue→Sim"
                     state.autoNextSimilar -> "∞ Similar"
                     else -> "∞ Off"
                 },
                 textColor = when {
                     inPlaylistMode -> colors.neonYellow
-                    state.autoNextSimilar -> colors.neonGreen
+                    inQueueMode || state.autoNextSimilar -> colors.neonGreen
                     else -> colors.textMuted
                 },
                 colors = colors,
@@ -1219,10 +1205,14 @@ private fun SettingsOverlayScreen(
     onToggleAutoSimilar: () -> Unit,
     onToggleTheme: () -> Unit,
     onSaveProfileId: (String) -> Unit,
+    onSaveSyncConfig: (String, String) -> Unit,
+    onSyncNow: () -> Unit,
     onResetMetrics: () -> Unit,
     onClose: () -> Unit
 ) {
     var profileInput by remember(state.profileId) { mutableStateOf(state.profileId) }
+    var endpointInput by remember(state.analyticsEndpointUrl) { mutableStateOf(state.analyticsEndpointUrl) }
+    var syncKeyInput by remember(state.analyticsSyncKey) { mutableStateOf(state.analyticsSyncKey) }
     var confirmReset by remember { mutableStateOf(false) }
 
     Column(
@@ -1383,8 +1373,76 @@ private fun SettingsOverlayScreen(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    MinimalPill("Reset Metrics DB", colors.neonPink, colors) {
-                        confirmReset = true
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MinimalPill("Sync Now", colors.neonGreen, colors) { onSyncNow() }
+                        MinimalPill("Reset Metrics DB", colors.neonPink, colors) {
+                            confirmReset = true
+                        }
+                    }
+                }
+            }
+
+            item {
+                SettingsSectionCard(title = "Vercel Analytics Site Sync", colors = colors) {
+                    Text(
+                        text = "Sends local listening events, track affinity & playlists to your private Vercel site.",
+                        color = colors.textMuted,
+                        fontSize = 11.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = endpointInput,
+                        onValueChange = { endpointInput = it },
+                        label = { Text("Analytics URL (https://...vercel.app)", fontSize = 11.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary,
+                            focusedBorderColor = colors.neonBlue,
+                            unfocusedBorderColor = colors.border
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = syncKeyInput,
+                        onValueChange = { syncKeyInput = it },
+                        label = { Text("Sync Key (Bearer Token)", fontSize = 11.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary,
+                            focusedBorderColor = colors.neonBlue,
+                            unfocusedBorderColor = colors.border
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Pending unsynced: ${state.pendingSyncEvents}",
+                                color = colors.neonYellow,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            state.lastSyncedStatus?.let { st ->
+                                Text(
+                                    text = st,
+                                    color = colors.neonGreen,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        MinimalPill("Save & Sync", colors.neonBlue, colors) {
+                            onSaveSyncConfig(endpointInput, syncKeyInput)
+                        }
                     }
                 }
             }
