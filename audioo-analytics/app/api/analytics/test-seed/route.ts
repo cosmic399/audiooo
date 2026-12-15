@@ -33,9 +33,9 @@ export async function POST() {
   ];
 
   const result = await ingestPhoneBatch({
-    profileId: 'pixel-main',
-    deviceName: 'Android Phone (Sample Seed)',
-    appVersion: '1.6.0',
+    profileId: 'dev_sample01',
+    deviceName: 'Pixel Sample Device',
+    appVersion: '1.6.2',
     downloadsCount: 6,
     playlists: [
       { id: '__downloads__', name: 'Downloads', trackCount: 6, isDownloadsFolder: true },

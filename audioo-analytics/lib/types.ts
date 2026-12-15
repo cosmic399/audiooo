@@ -46,6 +46,10 @@ export interface DeviceRecord {
   playlistsCount: number;
   playlistsJson?: IngestPlaylistSummary[];
   lastSyncAtMs: number;
+  lastTrackTitle?: string;
+  lastTrackArtist?: string;
+  totalListenSec?: number;
+  totalEvents?: number;
 }
 
 export interface IngestPayload {
@@ -73,6 +77,8 @@ export interface ConsolidatedAnalytics {
   selectedProfile: string;
   devices: DeviceRecord[];
   kpis: {
+    activeDevicesCount: number;
+    activeDevices24h: number;
     totalListenSec: number;
     totalPlays: number;
     totalCompletes: number;

@@ -30,10 +30,51 @@ export async function getConsolidatedAnalytics(
       ? raw.metrics
       : raw.metrics.filter((m) => m.profileId === selectedProfile);
 
+  // Enrich every known device with latest played track + listen totals
+  const nowMs = Date.now();
+  const cutoff24h = nowMs - 24 * 60 * 60 * 1000;
+  const eventsByDev = new Map<string, typeof raw.events>();
+  for (const ev of raw.events) {
+    const arr = eventsByDev.get(ev.profileId);
+    if (arr) arr.push(ev);
+    else eventsByDev.set(ev.profileId, [ev]);
+  }
+  const metricsByDev = new Map<string, typeof raw.metrics>();
+  for (const m of raw.metrics) {
+    const arr = metricsByDev.get(m.profileId);
+    if (arr) arr.push(m);
+    else metricsByDev.set(m.profileId, [m]);
+  }
+
+  const deviceMap = new Map(raw.devices.map((d) => [d.profileId, d]));
+  const enrichedAllDevices = Array.from(profileSet).map((pid) => {
+    const base = deviceMap.get(pid);
+    const devEvents = eventsByDev.get(pid) ?? [];
+    const devMetrics = metricsByDev.get(pid) ?? [];
+    const latestEv = devEvents[0]; // already sorted newest first
+    const latestMet = [...devMetrics].sort((a, b) => b.lastListenedMs - a.lastListenedMs)[0];
+    const listenSec = devMetrics.reduce((s, m) => s + m.totalListenSec, 0);
+    return {
+      profileId: pid,
+      deviceName: base?.deviceName || 'Android Device',
+      appVersion: base?.appVersion || '1.6.x',
+      downloadsCount: base?.downloadsCount ?? 0,
+      playlistsCount: base?.playlistsCount ?? 0,
+      playlistsJson: base?.playlistsJson ?? [],
+      lastSyncAtMs: base?.lastSyncAtMs ?? latestEv?.createdAtMs ?? latestMet?.lastListenedMs ?? nowMs,
+      lastTrackTitle: latestEv?.title || latestMet?.title,
+      lastTrackArtist: latestEv?.artist || latestMet?.artist,
+      totalListenSec: listenSec,
+      totalEvents: devEvents.length,
+    };
+  }).sort((a, b) => b.lastSyncAtMs - a.lastSyncAtMs);
+
   const devices =
     selectedProfile === 'ALL'
-      ? raw.devices
-      : raw.devices.filter((d) => d.profileId === selectedProfile);
+      ? enrichedAllDevices
+      : enrichedAllDevices.filter((d) => d.profileId === selectedProfile);
+
+  const activeDevices24h = enrichedAllDevices.filter((d) => d.lastSyncAtMs >= cutoff24h).length;
 
   // Merge metrics across selected profiles per trackId if ALL is active
   const trackMap = new Map<string, StoredMetricRow>();
@@ -187,7 +228,7 @@ export async function getConsolidatedAnalytics(
     .sort((a, b) => b.skipCount - a.skipCount || a.affinityScore - b.affinityScore)
     .slice(0, 10);
 
-  const downloadsCount = devices.reduce((sum, d) => Math.max(sum, d.downloadsCount), 0);
+  const downloadsCount = devices.reduce((sum, d) => sum + d.downloadsCount, 0);
   const playlists: IngestPlaylistSummary[] = devices.flatMap((d) => d.playlistsJson ?? []);
 
   return {
@@ -196,6 +237,8 @@ export async function getConsolidatedAnalytics(
     selectedProfile,
     devices,
     kpis: {
+      activeDevicesCount: enrichedAllDevices.length,
+      activeDevices24h,
       totalListenSec,
       totalPlays,
       totalCompletes,
